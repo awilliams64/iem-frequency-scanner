@@ -1,0 +1,3 @@
+# Required only for Live View, Real-time Zoom, Verify Engine and tuner-cursor scans.
+# The app offers to install it on first use.
+numpy

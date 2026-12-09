@@ -1,0 +1,13 @@
+# scan recordings and per-machine state
+scan_*.csv
+ovl_*.csv
+verify_*.csv
+scan_wwb.csv
+iem_scanner_settings.json
+iem_scanner_errors.log
+__pycache__/
+*.pyc
+# bundled SDR tools (download separately)
+Release/
+*.exe
+*.dll
