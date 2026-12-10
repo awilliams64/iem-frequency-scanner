@@ -44,7 +44,7 @@ import tkinter.font as tkfont
 from collections import defaultdict
 from tkinter import filedialog, messagebox, ttk
 
-APP_VERSION = "3.7"   # 3.0 Astro UI · 3.1 auto overload · 3.2 live/zoom · 3.3 tuner cursor + TV · 3.4 scans use tuner cursor · 3.5 retune-safe capture + verify · 3.7 QC pass
+APP_VERSION = "3.8"   # 3.0 Astro UI · 3.1 auto overload · 3.2 live/zoom · 3.3 tuner cursor + TV · 3.4 scans use tuner cursor · 3.5 retune-safe capture + verify · 3.7 QC pass · 3.8 show monitor
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 SETTINGS = os.path.join(APP_DIR, "iem_scanner_settings.json")
 
@@ -1069,6 +1069,7 @@ class App(tk.Tk):
         self.zoom_on = False
         self.np = None
         self.rt = None
+        self.monitor = None       # Show Monitor window (show_monitor.py)
         self.wf_img = None
         self.proc_log = []
 
@@ -1367,7 +1368,7 @@ class App(tk.Tk):
                  ("Preset Channels", self.load_channels),
                  ("Load Scan CSV", self.load_csv),
                  ("Export to WWB", self.export_wwb),
-                 ("", None))
+                 ("Show Monitor", self.open_monitor))
         for k, (text, cmd) in enumerate(tools):
             if cmd is None:
                 continue
@@ -1379,6 +1380,8 @@ class App(tk.Tk):
                 self.ovl_btn = btn
             if text == "Verify Engine":
                 self.ver_btn = btn
+            if text == "Show Monitor":
+                self.mon_btn = btn
             if col == 1:
                 row[0] += 1
 
@@ -1563,7 +1566,9 @@ class App(tk.Tk):
 
     def update_monitors(self):
         exe = self.rtl_var.get().strip() if hasattr(self, "rtl_var") else ""
-        if self.live_on:
+        if self.monitor is not None:
+            self.set_mon("sdr", "normal", "Show monitor")
+        elif self.live_on:
             self.set_mon("sdr", "normal", "Scanning" if self.live_mode == "scan"
                          else "Live")
         elif self.zoom_on:
@@ -1656,6 +1661,8 @@ class App(tk.Tk):
 
     def on_close(self):
         self.save_settings()
+        if self.monitor is not None:
+            self.monitor.close()
         if self.live_on:
             self.stop_live(quiet=True)
         if self.zoom_on:
@@ -2026,7 +2033,8 @@ class App(tk.Tk):
 
     def _refresh_buttons(self):
         streaming = self.live_on or self.zoom_on
-        st = "disabled" if (self.busy_task or streaming) else "normal"
+        mon = self.monitor is not None
+        st = "disabled" if (self.busy_task or streaming or mon) else "normal"
         self.scan_btn.config(state=st)
         self.ovl_btn.config(state=st)
         if hasattr(self, "ver_btn"):
@@ -2037,6 +2045,11 @@ class App(tk.Tk):
                              state="disabled" if self.busy_task else "normal")
         self.zoom_btn.config(text="Exit Zoom" if self.zoom_on else "Real-time Zoom",
                              state="disabled" if self.busy_task else "normal")
+        if mon:     # the monitor owns the dongle until its window closes
+            self.live_btn.config(state="disabled")
+            self.zoom_btn.config(state="disabled")
+        if hasattr(self, "mon_btn"):
+            self.mon_btn.config(state="disabled" if self.busy_task else "normal")
         self.stop_btn.config(state="normal" if (self.busy_task or streaming)
                              else "disabled")
 
@@ -3246,6 +3259,63 @@ class App(tk.Tk):
     RT_SPAN = 1.7e6          # displayed span (edges of the 2.4 MHz roll off)
     RT_OFF = 0.3             # MHz: tune off-centre so the DC spike misses the view
     RT_NFFT = 2048
+
+    # ---- show monitor (show_monitor.py) ----------------------------------
+    def open_monitor(self):
+        """Show-day watch on the planned IEM channels and their backups."""
+        if self.monitor is not None:
+            self.monitor.deiconify()
+            self.monitor.lift()
+            return
+        if self.busy_task:
+            return
+        plan = self.result.get("plan") if self.result else None
+        if not plan:
+            messagebox.showinfo("Show Monitor", "Run or load a scan first - the monitor "
+                                "watches the IEM channels in the Frequency Plan.")
+            return
+        if not self._need_numpy():
+            return
+        if not self._rtl_tcp_path():
+            messagebox.showerror("rtl_tcp not found",
+                                 "rtl_tcp.exe should be in the same folder as "
+                                 "rtl_power.exe (RTL-SDR Blog release, x64 folder).")
+            return
+        p = self.params()
+        if not p:
+            return
+        try:
+            import show_monitor
+        except ImportError as e:
+            messagebox.showerror("Show Monitor", "show_monitor.py must be in the same "
+                                 f"folder as this app.\n\n{e}")
+            return
+        if self.live_on:
+            self.stop_live(quiet=True)
+        if self.zoom_on:
+            self.stop_zoom(quiet=True)
+        deps = type("Deps", (), dict(A=A, draw_status=draw_status, Card=Card,
+                                     HopSweeper=HopSweeper, APP_DIR=APP_DIR))
+        targets = show_monitor.build_targets(plan, self.groups, self.result)
+        self.monitor = show_monitor.ShowMonitor(self, targets, p["gain"], deps)
+        self._refresh_buttons()
+        self.update_monitors()
+
+    def _monitor_spawn(self, gain, center_mhz):
+        """Start an rtl_tcp for the monitor; returns (proc, port)."""
+        port = free_port()
+        proc = self._spawn([self._rtl_tcp_path(), "-a", "127.0.0.1", "-p", str(port),
+                            "-s", str(self.RT_RATE),
+                            "-f", str(int(round(center_mhz * 1e6))), "-g", f"{gain:g}"])
+        self.proc_log = []
+        threading.Thread(target=self._read_log, args=(proc,), daemon=True).start()
+        return proc, port
+
+    def _monitor_closed(self):
+        self.monitor = None
+        self._refresh_buttons()
+        self.update_monitors()
+        self.status("Show monitor closed", "standby")
 
     def _need_numpy(self):
         if self.np is not None:
