@@ -2,6 +2,7 @@
 scan_*.csv
 ovl_*.csv
 verify_*.csv
+monitor_*.csv
 scan_wwb.csv
 iem_scanner_settings.json
 iem_scanner_errors.log

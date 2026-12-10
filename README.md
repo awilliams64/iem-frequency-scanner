@@ -11,6 +11,7 @@ The interface follows the [Astro UX Design System](https://www.astrouxds.com/) d
 - **AS-1200 D, N and P4 band charts** built in (15 groups x 14 channels each), plus any-frequency and custom preset lists
 - **Live View** (full band, about one sweep every 2 s) and **Real-time Zoom** (1.7 MHz wide, about 16-20 updates per second) with IEM channel presets and keys 1-9
 - **Overload check** before each scan, with automatic gain reduction, to flag false signals made inside the dongle
+- **Show Monitor** for show day: watches just the planned IEM channels and their backups (about one cycle a second), alerts on a lost or weak carrier or new signals beside an IEM, ranks the best backup channel right now, restarts the SDR stream on its own if it drops, and logs every alert to `monitor_*.csv`
 - **Verify Engine**: compares the hop engine against `rtl_power` on your hardware
 - **Other wireless coordination**: keeps IEMs at least 400 kHz from listed mics and checks intermodulation against them
 - **TV station labels** from the FCC TV Query for a ZIP code, city or coordinates
@@ -30,10 +31,18 @@ The interface follows the [Astro UX Design System](https://www.astrouxds.com/) d
 python iem_scanner_gui.py
 ```
 
+Keep `show_monitor.py` in the same folder.
+
 1. Close SDR# or any other program using the dongle.
 2. Point **rtl_power executable** at `x64\rtl_power.exe` (the app searches Documents, Downloads and Desktop).
 3. Pick the tuning band and the number of IEMs, then press **Start Scan**.
 4. Set every transmitter to the recommended **Group**, and each IEM to its channel.
+
+### Show day
+
+Press **Show Monitor** once you have a plan. With every IEM transmitting normally, let it learn its baseline (about 8 seconds), then leave it running. Click **TX ON** on any pack you're not using so it's watched as a spare. If a channel turns orange or red, the **Backup Channels** list shows which Group-Channel is clean right now. The monitor uses the dongle, so Live View and Real-time Zoom are off while it's open.
+
+The monitor can't hear an interferer sitting right on top of a live IEM carrier; it sees what appears beside the carrier and when a carrier drops. Listening to a channel (FM demodulation) is planned and will use the same SDR session.
 
 Scan from where the receivers will be, at the time you'll use the system, with all other gear running and your own IEM transmitters off.
 
