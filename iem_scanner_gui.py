@@ -42,9 +42,11 @@ import time
 import tkinter as tk
 import tkinter.font as tkfont
 from collections import defaultdict
+from functools import partial
+from typing import Any
 from tkinter import filedialog, messagebox, ttk
 
-APP_VERSION = "3.8"   # 3.0 Astro UI · 3.1 auto overload · 3.2 live/zoom · 3.3 tuner cursor + TV · 3.4 scans use tuner cursor · 3.5 retune-safe capture + verify · 3.7 QC pass · 3.8 show monitor
+APP_VERSION = "3.9"   # 3.0 Astro UI · 3.1 auto overload · 3.2 live/zoom · 3.3 tuner cursor + TV · 3.4 scans use tuner cursor · 3.5 retune-safe capture + verify · 3.7 QC pass · 3.8 glossary + show monitor · 3.9 merge
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 SETTINGS = os.path.join(APP_DIR, "iem_scanner_settings.json")
 
@@ -187,11 +189,11 @@ def load_rtl_power(path):
       bins   {freq_hz: [levels across sweeps]}
       sweeps [(time_str, {freq_hz: db}), ...] in time order
     """
-    bins = defaultdict(list)
-    sweeps = []
-    last_lo = None
+    bins: defaultdict[int, list[float]] = defaultdict(list)
+    sweeps: list[tuple[str, dict[int, float]]] = []
+    last_lo: float | None = None
     try:
-        with open(path, newline="") as f:
+        with open(path, newline="", encoding="utf-8", errors="replace") as f:
             for row in csv.reader(f):
                 if len(row) < 7:
                     continue
@@ -401,7 +403,7 @@ def plan_channels(scored, level, busy, n, spacing, groups=None, others=()):
             "short": len(fs) < n}
 
 
-def overload_compare(hi_csv, lo_csv, low, high, gain_hi, gain_lo):
+def overload_compare(hi_csv, lo_csv, low, high):
     """Compare a scan at high gain with one at low gain.
 
     Real signals keep roughly the same height above the noise floor when gain
@@ -417,7 +419,8 @@ def overload_compare(hi_csv, lo_csv, low, high, gain_hi, gain_lo):
     lo = {f: max(v) for f, v in bl.items()}
     lo_f = sorted(lo)
     # group bins >=15 dB over floor into signals
-    sigs, cur = [], []
+    sigs: list[list[float]] = []
+    cur: list[float] = []
     for f in sorted(hi):
         if hi[f] - fh >= 15:
             if cur and f - cur[-1] > 50e3:
@@ -516,7 +519,7 @@ def fcc_tv_stations(lat, lon, ch_lo, ch_hi, km):
 
 def parse_tvq(text):
     """Parse FCC TV Query pipe-delimited output (list=4)."""
-    out = {}
+    out: dict[Any, Any] = {}
     for line in text.splitlines():
         line = line.strip()
         if not line.startswith("|"):
@@ -536,7 +539,7 @@ def parse_tvq(text):
         old = out.get(key)                      # prefer the licence over a CP/STA
         if old is None or (old["status"] != "LIC" and st["status"] == "LIC"):
             out[key] = st
-    res = {}
+    res: dict[Any, Any] = {}
     for st in out.values():
         st["full"] = SERVICE_RANK.get(st["svc"], 2) == 0
         st["score"] = (st["erp"] + 0.01) / max(1.0, st["km"]) ** 2
@@ -573,7 +576,7 @@ class HopSweeper:
 
     def __init__(self, np, port, gain):
         self.np, self.port, self.gain = np, port, gain
-        self.sock = None
+        self.sock: Any = None
         self.buf = bytearray()
         self.base = 0          # absolute stream offset of buf[0]
         self.total = 0         # bytes received so far
@@ -731,7 +734,7 @@ def compare_spectra(ref, test, low, high, bin_khz=50):
     Returns dict(corr, ref_peaks, test_peaks, both, only_ref, only_test,
     series=[(mhz, ref_rel, test_rel)])."""
     def grid(d):
-        g = {}
+        g: dict[Any, Any] = {}
         for f, v in d.items():
             if low * 1e6 <= f <= high * 1e6:
                 k = int(f // (bin_khz * 1000))
@@ -831,7 +834,7 @@ class _KillOnCloseJob:
     def add(self, proc):
         if self.job:
             try:
-                self.k32.AssignProcessToJobObject(self.job, int(proc._handle))
+                self.k32.AssignProcessToJobObject(self.job, int(proc._handle))  # pylint: disable=protected-access
             except Exception:      # noqa: BLE001
                 pass
 
@@ -906,7 +909,7 @@ def waterfall_matrix(sweeps, low, high, W, H, floor, span=30.0):
             for x in range(W)]
     # per sweep: column max
     sw_cols = []
-    for t, d in swp:
+    for _, d in swp:
         vals = []
         for i, j in cols:
             best = None
@@ -929,7 +932,8 @@ def waterfall_matrix(sweeps, low, high, W, H, floor, span=30.0):
         for x in range(W):
             vs = [g[x] for g in grp if g[x] is not None]
             if vs:
-                row.append(int(max(0, min(63, (max(vs) - floor) / span * 63))))
+                row.append(int(max(0, min(63, (max(v for v in vs if v is not None) - floor)
+                                           / span * 63))))
             else:
                 row.append(-1)
         rows.append(row)
@@ -964,7 +968,6 @@ A = {
     "normal":        "#56f000",
     "standby":       "#2dccff",
     "off":           "#a4abb6",
-    "unclassified":  "#007a33",
 }
 STATUS_RANK = ["off", "standby", "normal", "caution", "serious", "critical"]
 
@@ -991,17 +994,243 @@ def draw_status(c, x, y, status, s=12):
         c.create_oval(*P(3, 3), *P(9, 9), fill=col, outline=col)
 
 
+# ---------------------------------------------------------------------------
+# Glossary: (key, term, short tooltip, full definition)
+# ---------------------------------------------------------------------------
+GLOSSARY = [
+    ("imd", "IMD (intermodulation)",
+     "Unwanted signals created when transmitters mix: 2xF1-F2 and 2xF2-F1.",
+     "Intermodulation distortion. When two or more transmitters run close together, "
+     "their signals mix in the electronics and create new signals that nobody is "
+     "transmitting on purpose.\n\n"
+     "With two IEMs the strongest products land at 2 x F1 - F2 and 2 x F2 - F1. "
+     "Example: 587.325 and 590.025 MHz make products at 584.625 and 592.725 MHz - "
+     "the same 2.7 MHz spacing, one below the pair and one above. With three or "
+     "more transmitters there are also A + B - C products, so the count grows fast: "
+     "2 products for two IEMs, up to 24 for four, well over 100 for eight.\n\n"
+     "If a product lands on another wireless system it interferes with that system; "
+     "if it lands on one of your own channels, your IEMs interfere with each other. "
+     "Galaxy designs each group so that no channel in it lands on another channel's "
+     "products, which is why the app keeps all your IEMs in one group.\n\n"
+     "On the chart: yellow dashed lines are your IMD products; orange ones land on "
+     "busy spectrum. Keep other wireless off these lines."),
+    ("group", "Group and Channel",
+     "Galaxy's preset sets: 15 groups x 14 channels. Use one group for all IEMs.",
+     "The AS-1200 can only tune to preset frequencies, organized as 15 groups of 14 "
+     "channels in each band (D, N, P4). Every channel in a group is chosen to be "
+     "intermod-compatible with the others in that group.\n\n"
+     "The app picks one group and a channel for each IEM - for example G5-C2 means "
+     "Group 5, Channel 2. Set every transmitter to the same group, and each one to "
+     "its own channel. The same frequency can appear in more than one group; the "
+     "Group-Ch column lists every setting that reaches it."),
+    ("floor", "Noise floor",
+     "The level of empty spectrum; the dashed grey line. Signals are measured above it.",
+     "The background level of the receiver and the room when nothing is "
+     "transmitting. The app takes it as the 10th percentile of the average levels in "
+     "your band, and draws it as the dashed grey line.\n\n"
+     "Most numbers in the app are relative to it: '+Flr' is how far a channel's peak "
+     "rose above the floor during the scan."),
+    ("peak", "Peak hold",
+     "The highest level seen at each frequency during the scan (blue trace).",
+     "For each frequency, the highest level seen in any sweep (blue trace). Peak "
+     "hold catches signals that only appear now and then, which is why the app ranks "
+     "channels mainly on their peak, not their average."),
+    ("average", "Average",
+     "The mean level at each frequency over time (lavender trace).",
+     "The mean level at each frequency (lavender trace): across all sweeps on the "
+     "full-band chart, and over about the last second in Real-time Zoom. A signal "
+     "with a high peak but a low average was intermittent; one with both high was "
+     "there most of the time."),
+    ("live", "Live trace",
+     "The most recent measurement (white trace), shown in Live View, scans and Zoom.",
+     "The latest measurement at each frequency (white trace). In Live View and "
+     "tuner-cursor scans it updates as the tuner passes; in Real-time Zoom it updates "
+     "about 16-20 times a second."),
+    ("waterfall", "Waterfall",
+     "Signal level over time: newest at the top. Steady signals make solid stripes.",
+     "A time-by-frequency picture: each row is one moment, newest at the top, and "
+     "the colour shows strength (dark = quiet, blue, then yellow and red = strong).\n\n"
+     "A steady signal draws a solid vertical stripe; an intermittent one draws dashes. "
+     "A sudden change across many lines at once usually means something near the "
+     "antenna changed - for example a power supply switching modes."),
+    ("sweep", "Sweep",
+     "One complete pass across the band.",
+     "One complete pass of the tuner across the scan range. A 10-minute scan "
+     "collects around 120 rtl_power sweeps (or about 300 with the tuner-cursor "
+     "engine). More sweeps catch more intermittent signals; the app warns when a scan "
+     "has fewer than 10."),
+    ("cursor", "Tuner cursor and hops",
+     "The highlighted band shows exactly where the tuner is right now.",
+     "The V4 can only look at about 2.4 MHz at once, so to cover the band it steps "
+     "('hops') across it, measuring 1.8 MHz at each step. The highlighted band with "
+     "the cyan edge is the tuner's actual position, and the faded bands behind it are "
+     "the last few hops. The Waterfall header shows the tuner frequency, hop number "
+     "and sweep time."),
+    ("zoom", "Real-time Zoom",
+     "A 1.7 MHz window updated ~20 times a second, for watching one channel.",
+     "Streams raw samples from the dongle and analyses them in the app, like SDR#. "
+     "It shows a 1.7 MHz window with about 1.2 kHz resolution, updated 16-20 times a "
+     "second, so short bursts that full-band sweeps miss become visible.\n\n"
+     "Use the preset buttons or keys 1-9 to jump between IEMs, click the chart to "
+     "retune, or use the arrow keys to step 100 kHz."),
+    ("slot", "Slot width",
+     "How much bandwidth around each channel is checked; 200 kHz fits the AS-1200 in stereo.",
+     "The width of spectrum the app checks around each candidate channel. An "
+     "AS-1200 transmitter occupies roughly 150-200 kHz in stereo and 60-80 kHz in "
+     "mono, so 200 kHz (stereo) or 100 kHz (mono) is right."),
+    ("spacing", "Min spacing",
+     "The closest any two of your IEMs may be, in MHz.",
+     "The minimum distance between any two of your IEM frequencies. 1.0 MHz is a "
+     "safe default. With many IEMs the app may relax this to Galaxy's own chart "
+     "spacing and says so in the plan."),
+    ("gain", "Gain",
+     "How much the dongle amplifies. Too high creates false signals (overload).",
+     "How much the dongle amplifies the antenna signal, in dB. Higher gain shows "
+     "weaker signals, but if strong signals are nearby the dongle overloads and "
+     "creates false signals of its own. 30 dB is a good start; the overload check "
+     "can lower it for you."),
+    ("overload", "Overload (false signals)",
+     "Signals created inside the dongle by strong nearby transmitters; not real.",
+     "When the dongle receives very strong signals at high gain, its own circuits "
+     "create extra signals that do not exist in the air. They look real on the "
+     "chart. A tell-tale sign: they shrink much faster than real signals when you "
+     "lower the gain. False signals found by the overload check are marked with a "
+     "red triangle."),
+    ("ovlcheck", "Overload Check",
+     "Two quick sweeps 15 dB apart in gain; signals that collapse are false.",
+     "Runs one sweep at your gain and one 15 dB lower. Real signals keep roughly "
+     "the same height above the noise floor; a signal whose height drops by 10 dB "
+     "or more is flagged as an overload product. With 'Auto-lower gain' on, the app "
+     "lowers the gain 5 dB at a time (up to 4 tries) until the check is clean, then "
+     "scans at that gain."),
+    ("verify", "Verify Engine",
+     "Compares the tuner-cursor engine with rtl_power on your hardware.",
+     "Sweeps once with rtl_power (the reference) and once with the tuner-cursor "
+     "engine, then overlays them. 'Shape correlation' of 1.00 means identical; 0.8 or "
+     "more with the same strong signals found by both means the engine is accurate."),
+    ("other", "Other Wireless",
+     "Mics and other systems you list; IEMs stay 400 kHz away and IMD is checked.",
+     "Frequencies of other wireless in use - handheld mics, lavs, guitar packs, "
+     "another IEM system. The app keeps your IEMs at least 400 kHz from them and "
+     "checks that no intermod product (yours, or from mixing with them) lands within "
+     "100 kHz of any carrier."),
+    ("busy", "Busy spectrum",
+     "More than 10 dB above the noise floor at some point during the scan.",
+     "A frequency whose peak rose more than 10 dB above the noise floor during the "
+     "scan. The app avoids putting IEMs or their intermod products on busy "
+     "spectrum."),
+    ("quietest", "Quietest channels (+Flr)",
+     "Channels ranked by how little activity they had; +Flr is peak above floor.",
+     "Candidate channels ranked from quietest, mostly by peak level. '+Flr' is how "
+     "far the peak rose above the noise floor: under 6 dB is clean (green), 6-10 dB "
+     "is caution (yellow), 10 dB or more is busy (orange)."),
+    ("tv", "TV channels and stations",
+     "6 MHz TV channels; a station on one makes that whole block unusable nearby.",
+     "US TV channels are 6 MHz wide; channels 33-36 cover the AS-1200 D band "
+     "(584-608 MHz). A strong digital TV station looks like a flat plateau about "
+     "5.4 MHz wide. The TV Stations lookup labels each channel with the licensed "
+     "transmitters near you from the FCC database."),
+    ("db", "dB and dBFS",
+     "Relative levels. RTL-SDR readings are uncalibrated - compare, don't measure.",
+     "Levels in the app are relative decibels: every 10 dB is ten times the power. "
+     "The RTL-SDR is not calibrated, so the numbers are good for comparing quiet and "
+     "busy spectrum, not for absolute power. dBFS (Real-time Zoom) is relative to "
+     "the dongle's full scale. rtl_power and the tuner-cursor engine use different "
+     "scales, so compare dB values only within one scan."),
+    ("comb", "Comb of signals",
+     "Evenly spaced lines - usually a switching power supply near the antenna.",
+     "A row of evenly spaced signals. It is usually not a transmitter but a nearby "
+     "switching power supply (laptop charger, LED driver, dimmer, USB hub); the "
+     "spacing equals its switching frequency, and it can change when the load "
+     "changes. Find the source by unplugging supplies one at a time in Live View."),
+    ("status", "Status symbols",
+     "Astro status: green normal, blue standby, yellow caution, orange serious, red critical.",
+     "The app uses the Astro UX status system: green circle = normal, blue ring = "
+     "standby, yellow square = caution, orange diamond = serious, red triangle = "
+     "critical, grey dot = off."),
+    ("wwb", "Wireless Workbench (WWB)",
+     "Shure's free coordination software; Export writes a scan it can import.",
+     "Shure Wireless Workbench is free frequency-coordination software for large "
+     "multi-brand wireless setups. 'Export to WWB' writes your scan in a format it "
+     "can import (Frequency Coordination > Scan Data > Import). Not needed for a "
+     "small Galaxy-only rig."),
+]
+GLOSS = {k: (t, s, d) for k, t, s, d in GLOSSARY}
+# widget texts in the UI -> glossary key (for hover help)
+UI_HELP = {
+    "Gain (dB)": "gain", "Slot width (kHz)": "slot", "Min spacing (MHz)": "spacing",
+    "Overload check before each scan": "ovlcheck", "Overload Check": "ovlcheck",
+    "Auto-lower gain if overloaded": "ovlcheck",
+    "Scan with tuner cursor (rtl_tcp engine)": "cursor", "Verify Engine": "verify",
+    "Other Wireless": "other", "TV Stations": "tv", "Export to WWB": "wwb",
+    "Real-time Zoom": "zoom", "Live View": "live", "Waterfall": "waterfall",
+    "Number of IEMs": "imd", "Tuning band": "group",
+    "Peak": "peak", "Average": "average", "IEM": "group", "IMD": "imd",
+    "Live": "live", "Other": "other", "False": "overload",
+}
+
+
+class Tooltip:
+    """Small Astro-styled hover tip for any widget."""
+
+    def __init__(self, widget, text, font):
+        self.w, self.text, self.font = widget, text, font
+        self.tip = self.job = None
+        widget.bind("<Enter>", self._sched, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def _sched(self, _e=None):
+        self._cancel()
+        self.job = self.w.after(450, self._show)
+
+    def _cancel(self):
+        if self.job:
+            try:
+                self.w.after_cancel(self.job)
+            except tk.TclError:
+                pass
+            self.job = None
+
+    def _show(self):
+        try:
+            x = self.w.winfo_rootx() + 10
+            y = self.w.winfo_rooty() + self.w.winfo_height() + 4
+            self.tip = tk.Toplevel(self.w)
+            self.tip.wm_overrideredirect(True)
+            self.tip.wm_geometry(f"+{x}+{y}")
+            tk.Label(self.tip, text=self.text, bg=A["base_header"], fg=A["text"],
+                     font=self.font, justify="left", wraplength=320, padx=10, pady=6,
+                     highlightthickness=1, highlightbackground=A["muted"]).pack()
+        except tk.TclError:
+            self.tip = None
+
+    def _hide(self, _e=None):
+        self._cancel()
+        if self.tip:
+            try:
+                self.tip.destroy()
+            except tk.TclError:
+                pass
+            self.tip = None
+
+
 class Card(tk.Frame):
     """Astro container: surface body with a header bar."""
 
-    def __init__(self, parent, title, fonts, right=None):
+    def __init__(self, parent, title, fonts, help_cmd=None):
         super().__init__(parent, bg=A["surface"], highlightthickness=1,
                          highlightbackground=A["base_header"])
         self.head = tk.Frame(self, bg=A["base_header"], height=36)
         self.head.pack(fill="x")
         self.head.pack_propagate(False)
         tk.Label(self.head, text=title, bg=A["base_header"], fg=A["text"],
-                 font=fonts["h"]).pack(side="left", padx=12)
+                 font=fonts["h"]).pack(side="left", padx=(12, 4))
+        if help_cmd:
+            q = tk.Label(self.head, text="?", bg=A["base_header"], fg=A["interactive"],
+                         font=fonts["bold"], cursor="hand2", padx=3)
+            q.pack(side="left")
+            q.bind("<Button-1>", lambda e: help_cmd())
         self.right = tk.Frame(self.head, bg=A["base_header"])
         self.right.pack(side="right", padx=8)
         self.body = tk.Frame(self, bg=A["surface"])
@@ -1011,7 +1240,7 @@ class Card(tk.Frame):
 class App(tk.Tk):
     # chart palette mapped to Astro meanings
     PEAK = A["interactive"]
-    AVG = A["muted"]
+    AVG = "#b49cff"          # average: distinct from peak blue and live white
     FLOOR = A["off"]
     GOOD = A["normal"]
     IMD = A["caution"]
@@ -1031,19 +1260,19 @@ class App(tk.Tk):
         self.busy_task = False
         self.scanning = False
         self.scan_csv = os.path.join(APP_DIR, "scan.csv")
-        self.result = None
+        self.result: Any = None
         self.sweeps = []
-        self.scan_start = 0
-        self.scan_secs = 0
+        self.scan_start = 0.0
+        self.scan_secs = 0.0
         self.channels = None
-        self.groups = AS1200_D
+        self.groups: dict[int, list[float]] | None = AS1200_D
         self.others = []
         self.suspects = []
         self.ovl_checked = False
         self.ovl_cache = {}       # (gain, low, high) -> (time, suspects)
         self.cancel = False
         self.check_proc = None
-        self.uiq = queue.Queue()  # worker threads -> Tk main thread
+        self.uiq: queue.Queue[Any] = queue.Queue()  # worker threads -> Tk main thread
         self.job = _KillOnCloseJob()
         self.tv = {}                # RF channel -> [station dicts]
         self.tv_loc, self.tv_km = "", 120.0
@@ -1053,7 +1282,7 @@ class App(tk.Tk):
         self.live_lock = threading.Lock()
         self.live_bins = {}
         self.live_freqs = None
-        self.live_sweeps = collections.deque(maxlen=1500)
+        self.live_sweeps: collections.deque[Any] = collections.deque(maxlen=1500)
         self.live_seq = 0
         self.live_last = {}
         self.live_keys = []
@@ -1061,21 +1290,24 @@ class App(tk.Tk):
         self.live_hopseq = 0
         self.live_hopdrawn = -1
         self.live_period = None
-        self.live_ctx = None
+        self.live_ctx: Any = None
         self.live_mode = "live"
         self.live_drawn = -1
         self._lw_cache = {}
         # real-time zoom
         self.zoom_on = False
-        self.np = None
-        self.rt = None
-        self.monitor = None       # Show Monitor window (show_monitor.py)
+        self.np: Any = None
+        self._gloss_win: Any = None
+        self._gloss_select: Any = None
+        self.rt: Any = None
+        self.monitor: Any = None  # Show Monitor window (show_monitor.py)
         self.wf_img = None
         self.proc_log = []
 
         self._fonts()
         self._style()
         self._build()
+        self._attach_help(self)
         self.load_settings()
         if not self.rtl_var.get() or not os.path.isfile(self.rtl_var.get()):
             self.rtl_var.set(find_rtl_power())
@@ -1102,12 +1334,11 @@ class App(tk.Tk):
         fams = set(tkfont.families(self))
         sans = "Roboto" if "Roboto" in fams else "Segoe UI"
         mono = "Roboto Mono" if "Roboto Mono" in fams else "Consolas"
-        self.F = {
+        self.F: dict[str, Any] = {
             "body": (sans, 10), "bold": (sans, 10, "bold"),
-            "small": (sans, 9), "tiny": (sans, 8),
+            "small": (sans, 9), "small_b": (sans, 9, "bold"), "tiny": (sans, 8),
             "h": (sans, 11, "bold"), "app": (sans, 14), "domain": (sans, 14, "bold"),
             "mono": (mono, 10), "mono_b": (mono, 10, "bold"), "mono_l": (mono, 16),
-            "class": (sans, 9, "bold"),
         }
         self.SANS, self.MONO = sans, mono
 
@@ -1200,9 +1431,6 @@ class App(tk.Tk):
     # ---- layout ---------------------------------------------------------
     def _build(self):
         F = self.F
-        # classification banner
-        tk.Label(self, text="UNCLASSIFIED", bg=A["unclassified"], fg=A["text"],
-                 font=F["class"]).pack(fill="x")
 
         # global status bar
         gsb = tk.Frame(self, bg=A["base_header"], height=60)
@@ -1288,7 +1516,7 @@ class App(tk.Tk):
         self.chan_label.grid(row=row[0], column=0, columnspan=2, sticky="w", padx=14)
         row[0] += 1
 
-        def pair(l1, v1, d1, l2, v2, d2):
+        def pair(l1, d1, l2, d2):
             tk.Label(b, text=l1, bg=A["surface"], fg=A["text2"], font=F["small"]).grid(
                 row=row[0], column=0, sticky="w", padx=14, pady=(8, 2))
             tk.Label(b, text=l2, bg=A["surface"], fg=A["text2"], font=F["small"]).grid(
@@ -1302,12 +1530,12 @@ class App(tk.Tk):
             row[0] += 1
             return a, c
 
-        self.low_var, self.high_var = pair("Low (MHz)", None, "584",
-                                           "High (MHz)", None, "607")
-        self.gain_var, self.dur_var = pair("Gain (dB)", None, "30",
-                                           "Duration (min)", None, "10")
-        self.slot_var, self.space_var = pair("Slot width (kHz)", None, "200",
-                                             "Min spacing (MHz)", None, "1.0")
+        self.low_var, self.high_var = pair("Low (MHz)", "584",
+                                           "High (MHz)", "607")
+        self.gain_var, self.dur_var = pair("Gain (dB)", "30",
+                                           "Duration (min)", "10")
+        self.slot_var, self.space_var = pair("Slot width (kHz)", "200",
+                                             "Min spacing (MHz)", "1.0")
 
         tk.Label(b, text="Number of IEMs", bg=A["surface"], fg=A["text2"],
                  font=F["small"]).grid(row=row[0], column=0, sticky="w", padx=14,
@@ -1368,10 +1596,9 @@ class App(tk.Tk):
                  ("Preset Channels", self.load_channels),
                  ("Load Scan CSV", self.load_csv),
                  ("Export to WWB", self.export_wwb),
-                 ("Show Monitor", self.open_monitor))
+                 ("Show Monitor", self.open_monitor),
+                 ("Glossary", self.open_glossary))
         for k, (text, cmd) in enumerate(tools):
-            if cmd is None:
-                continue
             btn = ttk.Button(b, text=text, command=cmd)
             col = k % 2
             btn.grid(row=row[0], column=col, sticky="we",
@@ -1389,7 +1616,7 @@ class App(tk.Tk):
         center = tk.PanedWindow(main, orient="vertical", bg=A["base"], sashwidth=8,
                                 bd=0, sashrelief="flat")
         main.add(center, minsize=500, stretch="always")
-        spec = Card(center, "Spectrum", F)
+        spec = Card(center, "Spectrum", F, help_cmd=lambda: self.open_glossary("peak"))
         center.add(spec, minsize=250, stretch="always")
         self.legend = tk.Frame(spec.right, bg=A["base_header"])
         self.legend.pack(side="right")
@@ -1407,10 +1634,11 @@ class App(tk.Tk):
         self.bind("<Left>", lambda e: self.zoom_step(-0.1))
         self.bind("<Right>", lambda e: self.zoom_step(0.1))
         for d in range(1, 10):
-            self.bind(str(d), lambda e, d=d: self.zoom_preset_key(d))
+            self.bind(str(d), partial(self._digit_key, d))
         self.canvas.bind("<Leave>", lambda e: self._hide_hover())
 
-        wfc = Card(center, "Waterfall", F)
+        wfc = Card(center, "Waterfall", F,
+                   help_cmd=lambda: self.open_glossary("waterfall"))
         center.add(wfc, minsize=150, height=260)
         self.wf_info = tk.Label(wfc.right, text="newest at top · max-hold per row",
                                 bg=A["base_header"], fg=A["placeholder"], font=F["tiny"])
@@ -1427,7 +1655,8 @@ class App(tk.Tk):
         main.add(right, minsize=240, width=340, stretch="never")
         self.main_pane, self.right_pane = main, right
         self._plan_w = 340
-        plan = Card(right, "Frequency Plan", F)
+        plan = Card(right, "Frequency Plan", F,
+                    help_cmd=lambda: self.open_glossary("group"))
         right.add(plan, minsize=300, stretch="always")
         self.out = tk.Text(plan.body, width=1, bg=A["surface"], fg=A["text2"],
                            relief="flat",
@@ -1475,7 +1704,8 @@ class App(tk.Tk):
         except Exception:                # noqa: BLE001
             pass
         try:
-            with open(os.path.join(APP_DIR, "iem_scanner_errors.log"), "a") as f:
+            with open(os.path.join(APP_DIR, "iem_scanner_errors.log"), "a",
+                      encoding="utf-8") as f:
                 f.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} {where}\n{tb}\n")
         except OSError:
             pass
@@ -1620,7 +1850,7 @@ class App(tk.Tk):
     # ---- settings -------------------------------------------------------
     def load_settings(self):
         try:
-            with open(SETTINGS) as f:
+            with open(SETTINGS, encoding="utf-8") as f:
                 s = json.load(f)
         except (OSError, ValueError):
             return
@@ -1654,21 +1884,31 @@ class App(tk.Tk):
              "hop_engine": self.hop_engine.get(),
              "tv_km": self.tv_km, "tv": {str(k): v for k, v in self.tv.items()}}
         try:
-            with open(SETTINGS, "w") as f:
+            with open(SETTINGS, "w", encoding="utf-8") as f:
                 json.dump(s, f, indent=1)
         except OSError:
             pass
 
     def on_close(self):
-        self.save_settings()
-        if self.monitor is not None:
-            self.monitor.close()
-        if self.live_on:
-            self.stop_live(quiet=True)
-        if self.zoom_on:
-            self.stop_zoom(quiet=True)
-        if self.proc and self.proc.poll() is None:
-            self.proc.terminate()
+        for step in (self.save_settings,
+                     lambda: self.monitor is not None and self.monitor.close(),
+                     lambda: self.live_on and self.stop_live(quiet=True),
+                     lambda: self.zoom_on and self.stop_zoom(quiet=True),
+                     lambda: (self.proc and self.proc.poll() is None
+                              and self.proc.terminate())):
+            try:
+                step()
+            except Exception:
+                pass
+        # Cancel every pending after() timer (clock tick, UI pump, zoom
+        # frames, layout fits).  Without this, Thonny's shell keeps the Tcl
+        # interpreter alive after the window closes and prints
+        # "invalid command name ..._tick" for each orphaned timer.
+        try:
+            for aid in self.tk.splitlist(self.tk.call("after", "info")):
+                self.after_cancel(aid)
+        except tk.TclError:
+            pass
         self.destroy()
 
     # ---- params ---------------------------------------------------------
@@ -1712,6 +1952,110 @@ class App(tk.Tk):
         self.auto_gain_cb.config(state="normal" if self.auto_ovl.get() else "disabled")
         self.save_settings()
 
+    # ---- help / glossary ---------------------------------------------------
+    def _heading(self, o, text, key):
+        """Plan-panel heading with a clickable '?' that opens the glossary."""
+        tag = f"help-{key}"
+        o.insert("end", "\n")
+        o.insert("end", text, "h")
+        o.insert("end", "  ?", ("h", "helplink", tag))
+        o.insert("end", "\n", "h")
+        o.tag_configure("helplink", foreground=A["interactive"])
+        o.tag_bind(tag, "<Button-1>", lambda e, k=key: self.open_glossary(k))
+        o.tag_bind(tag, "<Enter>", lambda e: o.config(cursor="hand2"))
+        o.tag_bind(tag, "<Leave>", lambda e: o.config(cursor="arrow"))
+
+    def _attach_help(self, w):
+        """Hover tips on setup labels, checkboxes and buttons named in UI_HELP."""
+        for ch in w.winfo_children():
+            try:
+                text = ch.cget("text")
+            except tk.TclError:
+                text = None
+            if isinstance(text, str) and text in UI_HELP:
+                Tooltip(ch, GLOSS[UI_HELP[text]][1], self.F["small"])
+            self._attach_help(ch)
+
+    def open_glossary(self, key=None):
+        win = getattr(self, "_gloss_win", None)
+        if win is not None and win.winfo_exists():
+            win.lift()
+            self._gloss_select(key)
+            return
+        win = self._dialog("Glossary")
+        self._gloss_win = win
+        F = self.F
+        body = tk.Frame(win, bg=A["surface"])
+        body.pack(fill="both", expand=True, padx=14, pady=(10, 0))
+        left = tk.Frame(body, bg=A["surface"])
+        left.pack(side="left", fill="y")
+        q = tk.StringVar()
+        ttk.Entry(left, textvariable=q, width=26).pack(fill="x")
+        lb = tk.Listbox(left, width=28, height=20, bg=A["input"], fg=A["text"],
+                        selectbackground=A["selected"], selectforeground=A["text"],
+                        highlightthickness=1, highlightbackground=A["muted"],
+                        relief="flat", font=F["body"], activestyle="none",
+                        exportselection=False)
+        lb.pack(fill="y", expand=True, pady=(6, 0))
+        txt = tk.Text(body, width=64, height=24, bg=A["surface"], fg=A["text2"],
+                      font=F["body"], wrap="word", relief="flat", padx=14, pady=4,
+                      highlightthickness=0, cursor="arrow", spacing2=2)
+        tsb = ttk.Scrollbar(body, orient="vertical", command=txt.yview)
+        txt.configure(yscrollcommand=tsb.set)
+        tsb.pack(side="right", fill="y")
+        txt.pack(side="left", fill="both", expand=True)
+        self._text_tags(txt)
+        shown: list[Any] = []
+
+        def fill(*_):
+            needle = q.get().strip().lower()
+            shown[:] = [k for k, t, sh, d in GLOSSARY
+                        if not needle or needle in (t + " " + sh + " " + d).lower()]
+            lb.delete(0, "end")
+            for k in shown:
+                lb.insert("end", GLOSS[k][0])
+            if shown:
+                pick(shown[0])
+
+        def pick(k):
+            if k not in shown:
+                return
+            i = shown.index(k)
+            lb.selection_clear(0, "end")
+            lb.selection_set(i)
+            lb.see(i)
+            t, sh, d = GLOSS[k]
+            txt.configure(state="normal")
+            txt.delete("1.0", "end")
+            txt.insert("end", t + "\n", "big")
+            txt.insert("end", sh + "\n\n", "val")
+            txt.insert("end", d + "\n")
+            txt.configure(state="disabled")
+
+        def on_sel(_e):
+            sel = lb.curselection()
+            if sel:
+                pick(shown[sel[0]])
+
+        lb.bind("<<ListboxSelect>>", on_sel)
+        q.trace_add("write", fill)
+        def select(k):
+            q.set("")
+            fill()
+            if k:
+                pick(k)
+        self._gloss_select = select
+        fill()
+        if key:
+            pick(key)
+        bar = tk.Frame(win, bg=A["surface"])
+        bar.pack(fill="x", padx=14, pady=12, before=body)
+        bar.pack_configure(side="bottom")
+        ttk.Button(bar, text="Close", style="Primary.TButton",
+                   command=win.destroy).pack(side="right")
+        win.geometry("940x600")
+        win.minsize(700, 420)
+
     # ---- dialogs --------------------------------------------------------
     def _dialog(self, title):
         win = tk.Toplevel(self, bg=A["surface"])
@@ -1740,7 +2084,7 @@ class App(tk.Tk):
         if not p:
             return
         chans = []
-        with open(p) as f:
+        with open(p, encoding="utf-8-sig", errors="replace") as f:
             for line in f:
                 tok = line.replace(",", " ").split()
                 if tok and not line.startswith("#"):
@@ -2070,7 +2414,7 @@ class App(tk.Tk):
         self.save_settings()
         self.cancel = False
         if self.auto_ovl.get():
-            hit = self.ovl_cache.get(self._ovl_key(p))
+            hit: Any = self.ovl_cache.get(self._ovl_key(p))
             fresh = hit and time.time() - hit[0] < self.OVL_CACHE_SECS
             if fresh and not (hit[1] and self.auto_gain.get()):
                 self.suspects, self.ovl_checked = list(hit[1]), True
@@ -2095,7 +2439,7 @@ class App(tk.Tk):
             g, tries = p["gain"], 0
             max_tries = 4 if auto else 1
             while True:
-                res, g_lo, results = self._run_check(
+                res, _, results = self._run_check(
                     p, g, f"Pre-scan check  {g:g} dB", tries, max_tries)
                 if self.cancel:
                     self._ui(self._task_cancelled, "Pre-scan check")
@@ -2246,7 +2590,7 @@ class App(tk.Tk):
         stamp = f"{time.strftime('%Y%m%d_%H%M%S')}_{step_i}"
         files = [(g_hi, os.path.join(APP_DIR, f"ovl_{stamp}_hi{g_hi:g}.csv")),
                  (g_lo, os.path.join(APP_DIR, f"ovl_{stamp}_lo{g_lo:g}.csv"))]
-        results = {}
+        results: dict[Any, Any] = {}
         for i, (g, f) in enumerate(files):
             if self.cancel:
                 return None, g_lo, results
@@ -2260,7 +2604,7 @@ class App(tk.Tk):
             self._ui(self.progress.configure, {"value": 100 * frac})
         if self.cancel:
             return None, g_lo, results
-        res = overload_compare(files[0][1], files[1][1], p["low"], p["high"], g_hi, g_lo)
+        res = overload_compare(files[0][1], files[1][1], p["low"], p["high"])
         for _, f in files:              # temporary sweep files
             try:
                 os.remove(f)
@@ -2288,7 +2632,7 @@ class App(tk.Tk):
             self._ui(self.prog_lbl.config, {"text": t, "fg": A["normal"]})
 
         def work():
-            res = {"err": None}
+            res: dict[str, Any] = {"err": None}
             stamp = time.strftime("%Y%m%d_%H%M%S")
             ref_csv = os.path.join(APP_DIR, f"verify_{stamp}_rtlpower.csv")
             try:
@@ -2312,7 +2656,7 @@ class App(tk.Tk):
                                      "-g", f"{p['gain']:g}"])
                 threading.Thread(target=self._read_log, args=(tproc,), daemon=True).start()
                 sw = HopSweeper(self.np, vport, p["gain"])
-                test = {}
+                test: dict[Any, Any] = {}
                 try:
                     sw.connect(tproc)
                     for k in range(2):              # both hop grids
@@ -2341,7 +2685,7 @@ class App(tk.Tk):
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _verify_done(self, res, p):
+    def _verify_done(self, res, _p):
         self._set_busy(False)
         self.progress["value"] = 100
         self.prog_lbl.config(text="Idle", fg=A["placeholder"])
@@ -2533,7 +2877,7 @@ class App(tk.Tk):
                                          filetypes=[("CSV", "*.csv")])
         if not p:
             return
-        with open(p, "w", newline="") as f:
+        with open(p, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             for fr, pk in zip(self.result["freqs"], self.result["peak"]):
                 w.writerow([f"{fr/1e6:.4f}", f"{pk:.1f}"])
@@ -2561,7 +2905,7 @@ class App(tk.Tk):
             o.insert("end", "GROUP ", "dim")
             o.insert("end", f"{plan['group']}\n", "big")
             o.insert("end", "Set every transmitter to this group\n", "dim")
-        o.insert("end", "\nAssignments\n", "h")
+        self._heading(o, "Assignments", "group")
         if plan:
             o.insert("end", f"   {'IEM':<4} {'Group-Ch':<9} {'MHz':>8}  {'Peak':>6}\n", "dim")
             for i, (f, ch) in enumerate(zip(plan["freqs"], plan["chans"]), 1):
@@ -2586,7 +2930,7 @@ class App(tk.Tk):
                      "critical")
 
         if plan and plan["imd"]:
-            o.insert("end", "\nIntermodulation\n", "h")
+            self._heading(o, "Intermodulation", "imd")
             busy = len(plan["imd_busy"])
             lv = "caution" if busy else "normal"
             self._sym(o, lv); o.insert("end", " ")
@@ -2600,7 +2944,7 @@ class App(tk.Tk):
             except ValueError:
                 lo_, hi_ = 0, 0
             chs = [ch for ch, (a, b) in TV_CHANNELS.items() if b > lo_ and a < hi_]
-            o.insert("end", "\nTV Stations\n", "h")
+            self._heading(o, "TV Stations", "tv")
             o.insert("end", f"   {self.tv_loc[:34]} · {self.tv_km * 0.621371:.0f} mi\n", "dim")
             for ch in chs:
                 sts = self.tv.get(ch) or []
@@ -2620,7 +2964,7 @@ class App(tk.Tk):
                     o.insert("end", f" {st['km'] * 0.621371:3.0f} mi "
                                     f"{st['erp']:g} kW {st['svc']}\n", "dim")
         if self.others:
-            o.insert("end", "\nOther Wireless\n", "h")
+            self._heading(o, "Other Wireless", "other")
             hits = plan["other_hits"] if plan else []
             for f, l in self.others:
                 bad = any(abs(f - h) < IMD_GUARD for h in hits)
@@ -2633,11 +2977,10 @@ class App(tk.Tk):
                 o.insert("end", " Intermod on a carrier: " +
                          ", ".join(f"{p:.3f}" for p in hits[:6]) + "\n", "serious")
 
-        o.insert("end", "\nQuietest " + ("Channels" if self.groups else "Slots") + "\n",
-                 "h")
+        self._heading(o, "Quietest " + ("Channels" if self.groups else "Slots"), "quietest")
         o.insert("end", f"   {'MHz':>8} {'Peak':>6} {'+Flr':>5}  "
                         f"{'Group-Ch' if self.groups else ''}\n", "dim")
-        for _, c, pk, av in r["slots"]:
+        for _, c, pk, _av in r["slots"]:
             d = pk - r["floor"]
             lv = "normal" if d < 6 else "caution" if d < 10 else "serious"
             self._sym(o, lv); o.insert("end", " ")
@@ -2701,8 +3044,12 @@ class App(tk.Tk):
         for col, name in items:
             tk.Frame(self.legend, bg=col, width=14, height=3).pack(side="left",
                                                                    padx=(10, 4))
-            tk.Label(self.legend, text=name, bg=A["base_header"], fg=A["text2"],
-                     font=self.F["tiny"]).pack(side="left")
+            lab = tk.Label(self.legend, text=name, bg=A["base_header"], fg=A["text2"],
+                           font=self.F["tiny"])
+            lab.pack(side="left")
+            key = UI_HELP.get(name)
+            if key:
+                Tooltip(lab, GLOSS[key][1], self.F["small"])
 
     def draw(self):
         if self.zoom_on:
@@ -2838,7 +3185,7 @@ class App(tk.Tk):
         W0, H0 = c.winfo_width(), c.winfo_height()
         if W0 < 100 or H0 < 40 or not hasattr(self, "_scale"):
             return
-        w, h, L, T, R, B = self._layout()
+        _, _, L, _, R, _ = self._layout()
         low, high, _, _ = self._scale
         top, bot = 8, H0 - 8
         c.create_rectangle(L, top, R, bot, outline=A["muted"], fill=A["input"])
@@ -2903,7 +3250,7 @@ class App(tk.Tk):
         if scan_p is None:
             p = self._check_ready()
             if not p:
-                return
+                return False
         else:
             p = scan_p
         if not self._need_numpy():
@@ -2925,7 +3272,7 @@ class App(tk.Tk):
                                 "-g", f"{p['gain']:g}"])
         except OSError as e:
             messagebox.showerror("Could not start rtl_tcp", str(e))
-            return
+            return False
         stamp = time.strftime("%Y%m%d_%H%M%S")
         path = os.path.join(APP_DIR, f"scan_{stamp}" +
                             ("_live.csv" if self.live_mode == "live" else ".csv"))
@@ -2983,7 +3330,7 @@ class App(tk.Tk):
         try:
             sw.connect(ctx["proc"])
             try:
-                fout = open(ctx["path"], "w")
+                fout = open(ctx["path"], "w", encoding="utf-8")  # pylint: disable=consider-using-with
             except OSError:
                 fout = None
             sweep = 0
@@ -3038,7 +3385,7 @@ class App(tk.Tk):
         self.live_sweeps.append((tstr, arr))
         self.live_seq += 1
 
-    def _live_ended(self, ctx):
+    def _live_ended(self, ctx: dict[str, Any]):
         if getattr(self, "live_ctx", None) is not ctx or not self.live_on:
             return
         err = ctx.get("err") or "stream ended"
@@ -3139,13 +3486,13 @@ class App(tk.Tk):
             keys = self.live_keys
             vals = [self.live_last[k] for k in keys]
         hop = self.live_hop
-        w, h, L, T, R, B = self._layout()
+        _, _, L, T, R, B = self._layout()
         low, high, ymin, ymax = self._scale
         X = lambda mhz: L + (mhz - low) / (high - low) * (R - L)
         Y = lambda db: B - (max(ymin, min(ymax, db)) - ymin) / (ymax - ymin) * (B - T)
         # tuner position: current hop window + fading trail of the last hops
         if hop:
-            cmhz, sw, i, n, t = hop
+            cmhz, _, _, n, _ = hop
             hw = HopSweeper.HALF
             step = 2 * hw
             for j, shade in ((3, "#13222f"), (2, "#152a3b"), (1, "#173349")):
@@ -3194,7 +3541,7 @@ class App(tk.Tk):
         W0, H0 = c.winfo_width(), c.winfo_height()
         if W0 < 100 or H0 < 40 or not hasattr(self, "_scale") or not self.result:
             return
-        w, h, L, T, R, B = self._layout()
+        _, _, L, _, R, _ = self._layout()
         low, high, _, _ = self._scale
         top, bot = 8, H0 - 8
         c.create_rectangle(L, top, R, bot, outline=A["muted"], fill=A["input"])
@@ -3301,7 +3648,7 @@ class App(tk.Tk):
         self._refresh_buttons()
         self.update_monitors()
 
-    def _monitor_spawn(self, gain, center_mhz):
+    def monitor_spawn(self, gain, center_mhz):
         """Start an rtl_tcp for the monitor; returns (proc, port)."""
         port = free_port()
         proc = self._spawn([self._rtl_tcp_path(), "-a", "127.0.0.1", "-p", str(port),
@@ -3311,7 +3658,7 @@ class App(tk.Tk):
         threading.Thread(target=self._read_log, args=(proc,), daemon=True).start()
         return proc, port
 
-    def _monitor_closed(self):
+    def monitor_closed(self):
         self.monitor = None
         self._refresh_buttons()
         self.update_monitors()
@@ -3381,7 +3728,7 @@ class App(tk.Tk):
     def on_dclick(self, e):
         if self.zoom_on or not hasattr(self, "_scale"):
             return
-        w, h, L, T, R, B = self._layout()
+        _, _, L, T, R, B = self._layout()
         if not (L <= e.x <= R and T <= e.y <= B):
             return
         low, high, _, _ = self._scale
@@ -3390,7 +3737,7 @@ class App(tk.Tk):
     def on_click(self, e):
         if not self.zoom_on or not self.rt:
             return
-        w, h, L, T, R, B = self._layout()
+        _, _, L, T, R, B = self._layout()
         if not (L <= e.x <= R and T <= e.y <= B):
             return
         lo = self.rt["center"] - self.RT_SPAN / 2e6
@@ -3522,7 +3869,7 @@ class App(tk.Tk):
                                                       sticky="nw", padx=(0, 8), pady=3)
         width = max(400, self.canvas.winfo_width())
         per_row = max(2, (width - 110) // 150)
-        items = []
+        items: list[tk.Widget] = []
         n_iem = 0
         for lab, f, kind in presets:
             on = cen is not None and abs(cen - f) < 0.0063
@@ -3537,7 +3884,7 @@ class App(tk.Tk):
             else:
                 text = lab if len(lab) <= 22 else lab[:21] + "…"
             items.append(ttk.Button(left, text=text, style=style,
-                                    command=lambda f=f: self.zoom_retune(f)))
+                                    command=partial(self.zoom_retune, f)))
         if not presets:
             items.append(tk.Label(left, text="no IEM plan yet - run or load a scan",
                                   bg=A["surface"], fg=A["placeholder"], font=F["tiny"]))
@@ -3559,13 +3906,16 @@ class App(tk.Tk):
             cb = ttk.Combobox(left, textvariable=self._gc_var, values=vals, width=17,
                               state="readonly")
 
-            def picked(e):
+            def picked(_e):
                 self._gc_sel = self._gc_var.get()
                 self.zoom_retune(float(self._gc_sel.split()[-1]))
             cb.bind("<<ComboboxSelected>>", picked)
             items.append(cb)
         for k, w in enumerate(items):
             w.grid(row=k // per_row, column=1 + k % per_row, sticky="we", padx=2, pady=2)
+
+    def _digit_key(self, d, _e=None):
+        self.zoom_preset_key(d)
 
     def zoom_preset_key(self, d):
         if not self.zoom_on or self._typing():
@@ -3586,6 +3936,7 @@ class App(tk.Tk):
         center = round(center / 0.0125) * 0.0125
         rt["center"] = center
         rt["peak"] = None
+        rt["avg_lin"] = None
         rt["avg"] = None
         sw = rt.get("sw")
         if sw and sw.sock:
@@ -3660,8 +4011,11 @@ class App(tk.Tk):
         if res is not None:
             np = self.np
             f, db = res
-            rt["avg"] = db if rt["avg"] is None or len(rt["avg"]) != len(db) \
-                else rt["avg"] * 0.85 + db * 0.15
+            lin = 10 ** (db / 10)
+            al = rt.get("avg_lin")
+            # exponential average of power (~1 s at 20 fps), shown in dB
+            rt["avg_lin"] = lin if al is None or len(al) != len(lin) else al * 0.95 + lin * 0.05
+            rt["avg"] = 10 * np.log10(rt["avg_lin"])
             rt["peak"] = db.copy() if rt["peak"] is None or len(rt["peak"]) != len(db) \
                 else np.maximum(rt["peak"] - 0.02, db)       # slow decay
             lo_, hi_ = float(np.percentile(rt["avg"], 10)), float(db.max())
@@ -3677,7 +4031,7 @@ class App(tk.Tk):
         self.after(40, self._rt_frame)
 
     def _zoom_geom(self):
-        w, h, L, T, R, B = self._layout()
+        _, _, L, T, R, B = self._layout()
         rt = self.rt
         lo = rt["center"] - self.RT_SPAN / 2e6
         hi = rt["center"] + self.RT_SPAN / 2e6
@@ -3727,16 +4081,17 @@ class App(tk.Tk):
         while m < hi:
             c.create_line(X(m), B, X(m), B + 4, fill=A["placeholder"])
             c.create_line(X(m), T, X(m), B, fill=self.GRID)
-            c.create_text(X(m), B + 14, text=f"{m:.2f}", fill=A["placeholder"],
-                          font=F["tiny"])
+            if X(m) < R - 34:
+                c.create_text(X(m), B + 14, text=f"{m:.2f}", fill=A["placeholder"],
+                              font=F["tiny"])
             m += 0.25
         c.create_text(R, B + 14, text="MHz", anchor="e", fill=A["placeholder"],
                       font=F["tiny"])
         c.create_line(X(rt["center"]), T, X(rt["center"]), B, fill=A["muted"],
                       dash=(2, 4))
         if self.groups:
-            for g, chans in self.groups.items():
-                for ch, f in enumerate(chans, 1):
+            for chans in self.groups.values():
+                for f in chans:
                     if lo <= f <= hi:
                         c.create_line(X(f), B, X(f), B - 5, fill=A["muted"])
         if plan:
@@ -3764,9 +4119,9 @@ class App(tk.Tk):
                 draw_status(c, X(f), T + 52, "critical", 12)
         c.create_rectangle(L, T, R, B, outline=A["muted"])
         rt["ids"] = {
-            "avg": c.create_line(L, B, R, B, fill=self.AVG, width=1),
-            "peak": c.create_line(L, B, R, B, fill=self.PEAK, width=1),
             "cur": c.create_line(L, B, R, B, fill=A["text"], width=1),
+            "peak": c.create_line(L, B, R, B, fill=self.PEAK, width=1),
+            "avg": c.create_line(L, B, R, B, fill=self.AVG, width=2),
             "info": c.create_text(L + 6, B - 6, text="", anchor="sw",
                                   fill=A["placeholder"], font=F["tiny"]),
         }
@@ -3778,8 +4133,13 @@ class App(tk.Tk):
         top, bot = 8, max(20, H0 - 8)
         wc.create_rectangle(L, top, R, bot, outline=A["muted"], fill=A["input"])
         Wd, Hd = max(10, int(R - L) - 1), max(10, int(bot - top) - 1)
-        rt["img"] = tk.PhotoImage(width=Wd, height=Hd)
-        rt["img2"] = tk.PhotoImage(width=Wd, height=Hd)
+        # keep the existing waterfall unless the size or tuned frequency changed
+        # (a dB rescale or overlay redraw must not wipe its history)
+        wf_key = (Wd, Hd, rt["center"])
+        if rt.get("wf_key") != wf_key or rt.get("img") is None:
+            rt["img"] = tk.PhotoImage(width=Wd, height=Hd)
+            rt["img2"] = tk.PhotoImage(width=Wd, height=Hd)
+            rt["wf_key"] = wf_key
         rt["img_id"] = wc.create_image(L + 1, top + 1, image=rt["img"], anchor="nw")
         rt["wf_dim"] = (Wd, Hd)
         for f in (plan["freqs"] if plan else []):
@@ -3820,8 +4180,11 @@ class App(tk.Tk):
         # waterfall: shift down 1 row, draw newest on top
         Wd, Hd = rt["wf_dim"]
         cols = np.clip((np.arange(Wd) / Wd * len(f)).astype(int), 0, len(f) - 1)
-        span = max(20.0, yhi - ylo - 12)
-        vals = np.clip((rt["db"][cols] - (ylo + 6)) / span * 63, 0, 63).astype(int)
+        if rt.get("wf_ref") is None or rt.get("wf_ref_key") != rt.get("wf_key"):
+            rt["wf_ref"] = (ylo + 6, max(20.0, yhi - ylo - 12))
+            rt["wf_ref_key"] = rt.get("wf_key")
+        ref, span = rt["wf_ref"]
+        vals = np.clip((rt["db"][cols] - ref) / span * 63, 0, 63).astype(int)
         row = "{" + " ".join(HEAT[v] for v in vals) + "}"
         src, dst = rt["img"], rt["img2"]
         dst.tk.call(dst, "copy", src, "-from", 0, 0, Wd, Hd - 1, "-to", 0, 1)
@@ -3835,7 +4198,7 @@ class App(tk.Tk):
         rt = self.rt
         if not rt or rt.get("geom") is None or "db" not in rt:
             return
-        L, T, R, B, lo, hi, ylo, yhi = rt["geom"]
+        L, T, R, B, lo, hi, _, _ = rt["geom"]
         if not (L <= e.x <= R and T <= e.y <= B):
             self._hide_hover()
             return
@@ -3875,7 +4238,7 @@ class App(tk.Tk):
             return
         if not self.result or not hasattr(self, "_scale"):
             return
-        w, h, L, T, R, B = self._layout()
+        _, _, L, T, R, B = self._layout()
         if not (L <= e.x <= R and T <= e.y <= B):
             self._hide_hover()
             return
@@ -3905,7 +4268,7 @@ class App(tk.Tk):
             return
         if not getattr(self, "wf_rows", None) or not hasattr(self, "wf_geom"):
             return
-        w, h, L, T, R, B = self._layout()
+        _, _, L, _, R, _ = self._layout()
         y0, y1 = self.wf_geom
         if not (L <= e.x <= R and y0 <= e.y <= y1):
             self.wf.delete("hover")

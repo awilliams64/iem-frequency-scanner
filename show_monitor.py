@@ -37,6 +37,8 @@ import queue
 import threading
 import time
 import tkinter as tk
+from functools import partial
+from typing import Any
 from tkinter import ttk
 
 BIN_HZ = 12500
@@ -131,8 +133,8 @@ class Analyzer:
         self.lost_db = 10.0
         self.t0 = None
         self.cycles = 0
-        self.learn = {t.name: [] for t in targets}
-        self.base = {}
+        self.learn: dict[str, list[Any]] = {t.name: [] for t in targets}
+        self.base: dict[str, Any] = {}
         self.st = {t.name: self._fresh() for t in targets}
 
     @staticmethod
@@ -192,7 +194,7 @@ class Analyzer:
             if t.kind == "iem" and t.tx_on:
                 self._eval_iem(np, t, s, r)
             else:
-                self._eval_backup(np, t, s, r, now, active)
+                self._eval_backup(t, s, r, now, active)
             s["hist"].append((now, s["snr"], s["guard"]))
             if s["status"] != old:
                 changes.append((t, old, s["status"], s["text"]))
@@ -234,7 +236,7 @@ class Analyzer:
         else:
             s["status"], s["text"] = "normal", "Clear"
 
-    def _eval_backup(self, np, t, s, r, now, active):
+    def _eval_backup(self, t, s, r, now, active):
         c = WIN_K
         lvl = float(r[c - BACKUP_K:c + BACKUP_K + 1].max())
         s["snr"], s["guard"] = lvl, None
@@ -297,7 +299,7 @@ class MonitorEngine:
                 t0 = time.time()
                 cycle = {}
                 for c, grp in self.hops:
-                    if not self.alive:
+                    if not self.running():   # stop() runs on another thread
                         return
                     freqs, db = self.sw.hop(c)
                     f = np.asarray(freqs, dtype=np.int64)
@@ -315,6 +317,9 @@ class MonitorEngine:
         except OSError as e:
             if self.alive:
                 self.q.put(("error", str(e)))
+
+    def running(self):
+        return self.alive
 
     def stop(self):
         self.alive = False
@@ -361,18 +366,18 @@ class ShowMonitor(tk.Toplevel):
         self.geometry("1180x760")
         self.minsize(900, 560)
         self.configure(bg=A["base"])
-        self.q = queue.Queue()
+        self.q: queue.Queue[Any] = queue.Queue()
         self.an = Analyzer(targets)
         self.engine = None
         self.proc = None
         self.closing = False
-        self.restarts = collections.deque()
+        self.restarts: collections.deque[float] = collections.deque()
         self.cycle_s = None
         self.started = time.time()
         self.last_cycle = None
-        self.state = "connecting"
+        self.sdr_state = "connecting"   # connecting/running/restarting/error
         stamp = time.strftime("%Y%m%d_%H%M%S")
-        self.csv_path = os.path.join(deps.APP_DIR, f"monitor_{stamp}.csv")
+        self.csv_path: str | None = os.path.join(deps.APP_DIR, f"monitor_{stamp}.csv")
         self._csv_header()
         self._build()
         self.protocol("WM_DELETE_WINDOW", self.close)
@@ -388,15 +393,15 @@ class ShowMonitor(tk.Toplevel):
     def _start_stream(self):
         hops = plan_hops([t.mhz for t in self.targets])
         try:
-            self.proc, port = self.app._monitor_spawn(self.gain, hops[0][0])
+            self.proc, port = self.app.monitor_spawn(self.gain, hops[0][0])
         except OSError as e:
             self.log(f"Could not start rtl_tcp: {e}", "critical")
-            self.state = "error"
+            self.sdr_state = "error"
             return
         sw = self.d.HopSweeper(self.np, port, self.gain)
         self.engine = MonitorEngine(self.np, sw, self.targets, self.q)
         threading.Thread(target=self.engine.run, args=(self.proc,), daemon=True).start()
-        self.state = "connecting"
+        self.sdr_state = "connecting"
 
     def _stop_stream(self):
         if self.engine:
@@ -412,7 +417,7 @@ class ShowMonitor(tk.Toplevel):
             self.restarts.popleft()
         self._stop_stream()
         if len(self.restarts) >= self.MAX_RESTARTS:
-            self.state = "error"
+            self.sdr_state = "error"
             self.log(f"SDR stream lost ({why}) - gave up after {self.MAX_RESTARTS} "
                      "restarts in 10 min. Check the USB cable, then press Restart SDR.",
                      "critical")
@@ -420,7 +425,7 @@ class ShowMonitor(tk.Toplevel):
             self._beep()
             return
         self.restarts.append(now)
-        self.state = "restarting"
+        self.sdr_state = "restarting"
         self.log(f"SDR stream lost ({why}) - restarting", "serious")
         self._event("SDR", "", "serious", f"restart: {why}")
         self.after(1200, lambda: not self.closing and self._start_stream())
@@ -434,7 +439,7 @@ class ShowMonitor(tk.Toplevel):
     def close(self):
         self.closing = True
         self._stop_stream()
-        self.app._monitor_closed()
+        self.app.monitor_closed()
         self.destroy()
 
     # ---- polling ------------------------------------------------------------
@@ -445,7 +450,7 @@ class ShowMonitor(tk.Toplevel):
             while True:
                 kind, data = self.q.get_nowait()
                 if kind == "connected":
-                    self.state = "running"
+                    self.sdr_state = "running"
                     self.log("SDR connected", "normal")
                 elif kind == "error":
                     self._restart(data)
@@ -454,7 +459,7 @@ class ShowMonitor(tk.Toplevel):
         except queue.Empty:
             pass
         # watchdog: no cycle in 10 s while running
-        if (self.state == "running" and self.last_cycle
+        if (self.sdr_state == "running" and self.last_cycle
                 and time.time() - self.last_cycle > 10):
             self.last_cycle = None
             self._restart("no data for 10 s")
@@ -480,8 +485,10 @@ class ShowMonitor(tk.Toplevel):
 
     # ---- logging ------------------------------------------------------------
     def _csv_header(self):
+        if not self.csv_path:
+            return
         try:
-            with open(self.csv_path, "w", newline="") as f:
+            with open(self.csv_path, "w", newline="", encoding="utf-8") as f:
                 csv.writer(f).writerow(["utc", "local", "target", "mhz", "status",
                                         "detail"])
         except OSError:
@@ -491,7 +498,7 @@ class ShowMonitor(tk.Toplevel):
         if not self.csv_path:
             return
         try:
-            with open(self.csv_path, "a", newline="") as f:
+            with open(self.csv_path, "a", newline="", encoding="utf-8") as f:
                 csv.writer(f).writerow([time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()),
                                         time.strftime("%H:%M:%S"), name,
                                         f"{mhz:.3f}" if mhz != "" else "", status, text])
@@ -618,6 +625,9 @@ class ShowMonitor(tk.Toplevel):
         self.an.relearn()
         self.log("Re-learning baseline (~8 s)", "standby")
 
+    def _tx_click(self, t, _e=None):
+        self._toggle_tx(t)
+
     def _toggle_tx(self, t):
         t.tx_on = not t.tx_on
         self.an.st[t.name].update(status="standby", text="", over=0, under=0, lost=0,
@@ -630,9 +640,9 @@ class ShowMonitor(tk.Toplevel):
     # ---- drawing ------------------------------------------------------------
     def _draw_banner(self):
         A = self.A
-        if self.state in ("connecting", "restarting"):
-            st, txt = "standby", "CONNECTING" if self.state == "connecting" else "RESTARTING SDR"
-        elif self.state == "error":
+        if self.sdr_state in ("connecting", "restarting"):
+            st, txt = "standby", "CONNECTING" if self.sdr_state == "connecting" else "RESTARTING SDR"
+        elif self.sdr_state == "error":
             st, txt = "critical", "SDR OFFLINE"
         elif self.an.learning:
             st, txt = "standby", "LEARNING BASELINE"
@@ -654,7 +664,7 @@ class ShowMonitor(tk.Toplevel):
             sub += f"  ·  logging to {os.path.basename(self.csv_path)}"
         best = self.an.ranked_backups()
         if best and not self.an.learning:
-            t, dur = best[0]
+            t, _ = best[0]
             if self.an.st[t.name]["clear_since"] is not None:
                 sub += f"  ·  best backup {t.gc or t.name} {t.mhz:.3f}"
         self.ban_sub.config(text=sub)
@@ -693,7 +703,7 @@ class ShowMonitor(tk.Toplevel):
                           text="TX ON" if t.tx_on else "TX OFF (spare)",
                           fill=A["normal"] if t.tx_on else A["off"],
                           font=F["tiny"], tags=tag)
-            c.tag_bind(tag, "<Button-1>", lambda e, t=t: self._toggle_tx(t))
+            c.tag_bind(tag, "<Button-1>", partial(self._tx_click, t))
             c.tag_bind(tag, "<Enter>", lambda e: c.config(cursor="hand2"))
             c.tag_bind(tag, "<Leave>", lambda e: c.config(cursor=""))
             txt = s["text"] if t.tx_on else (f"Spare: {s['text']}" if s["text"] else "Spare")
@@ -812,7 +822,7 @@ class ShowMonitor(tk.Toplevel):
                           text="BEST BACKUP" if best else s["text"],
                           fill=A["normal"] if best else A[s["status"]]
                           if s["status"] in ("caution", "serious") else A["text2"],
-                          font=F["class"] if best else F["small"])
+                          font=F["small_b"] if best else F["small"])
             c.create_text(cols[4], y + 8, anchor="w",
                           text=f"{int(dur) // 60}:{int(dur) % 60:02d}"
                           if s["clear_since"] else "—", fill=A["text2"], font=F["mono"])

@@ -16,6 +16,7 @@ The interface follows the [Astro UX Design System](https://www.astrouxds.com/) d
 - **Other wireless coordination**: keeps IEMs at least 400 kHz from listed mics and checks intermodulation against them
 - **TV station labels** from the FCC TV Query for a ZIP code, city or coordinates
 - **Shure Wireless Workbench** scan export
+- Built-in **glossary** of RF terms (IMD, noise floor, overload and more), with hover tips
 - Event log with UTC timestamps; errors also go to `iem_scanner_errors.log`
 
 ## Requirements
@@ -45,6 +46,49 @@ Press **Show Monitor** once you have a plan. With every IEM transmitting normall
 The monitor can't hear an interferer sitting right on top of a live IEM carrier; it sees what appears beside the carrier and when a carrier drops. Listening to a channel (FM demodulation) is planned and will use the same SDR session.
 
 Scan from where the receivers will be, at the time you'll use the system, with all other gear running and your own IEM transmitters off.
+
+## Glossary
+
+The same definitions are in the app: the **Glossary** button, the **?** next to panel and section headings, and hover tips on settings and legend items.
+
+- **IMD (intermodulation)**: Intermodulation distortion. When two or more transmitters run close together, their signals mix in the electronics and create new signals that nobody is transmitting on purpose.
+
+  With two IEMs the strongest products land at 2 x F1 - F2 and 2 x F2 - F1. Example: 587.325 and 590.025 MHz make products at 584.625 and 592.725 MHz - the same 2.7 MHz spacing, one below the pair and one above. With three or more transmitters there are also A + B - C products, so the count grows fast: 2 products for two IEMs, up to 24 for four, well over 100 for eight.
+
+  If a product lands on another wireless system it interferes with that system; if it lands on one of your own channels, your IEMs interfere with each other. Galaxy designs each group so that no channel in it lands on another channel's products, which is why the app keeps all your IEMs in one group.
+
+  On the chart: yellow dashed lines are your IMD products; orange ones land on busy spectrum. Keep other wireless off these lines.
+- **Group and Channel**: The AS-1200 can only tune to preset frequencies, organized as 15 groups of 14 channels in each band (D, N, P4). Every channel in a group is chosen to be intermod-compatible with the others in that group.
+
+  The app picks one group and a channel for each IEM - for example G5-C2 means Group 5, Channel 2. Set every transmitter to the same group, and each one to its own channel. The same frequency can appear in more than one group; the Group-Ch column lists every setting that reaches it.
+- **Noise floor**: The background level of the receiver and the room when nothing is transmitting. The app takes it as the 10th percentile of the average levels in your band, and draws it as the dashed grey line.
+
+  Most numbers in the app are relative to it: '+Flr' is how far a channel's peak rose above the floor during the scan.
+- **Peak hold**: For each frequency, the highest level seen in any sweep (blue trace). Peak hold catches signals that only appear now and then, which is why the app ranks channels mainly on their peak, not their average.
+- **Average**: The mean level at each frequency (lavender trace): across all sweeps on the full-band chart, and over about the last second in Real-time Zoom. A signal with a high peak but a low average was intermittent; one with both high was there most of the time.
+- **Live trace**: The latest measurement at each frequency (white trace). In Live View and tuner-cursor scans it updates as the tuner passes; in Real-time Zoom it updates about 16-20 times a second.
+- **Waterfall**: A time-by-frequency picture: each row is one moment, newest at the top, and the colour shows strength (dark = quiet, blue, then yellow and red = strong).
+
+  A steady signal draws a solid vertical stripe; an intermittent one draws dashes. A sudden change across many lines at once usually means something near the antenna changed - for example a power supply switching modes.
+- **Sweep**: One complete pass of the tuner across the scan range. A 10-minute scan collects around 120 rtl_power sweeps (or about 300 with the tuner-cursor engine). More sweeps catch more intermittent signals; the app warns when a scan has fewer than 10.
+- **Tuner cursor and hops**: The V4 can only look at about 2.4 MHz at once, so to cover the band it steps ('hops') across it, measuring 1.8 MHz at each step. The highlighted band with the cyan edge is the tuner's actual position, and the faded bands behind it are the last few hops. The Waterfall header shows the tuner frequency, hop number and sweep time.
+- **Real-time Zoom**: Streams raw samples from the dongle and analyses them in the app, like SDR#. It shows a 1.7 MHz window with about 1.2 kHz resolution, updated 16-20 times a second, so short bursts that full-band sweeps miss become visible.
+
+  Use the preset buttons or keys 1-9 to jump between IEMs, click the chart to retune, or use the arrow keys to step 100 kHz.
+- **Slot width**: The width of spectrum the app checks around each candidate channel. An AS-1200 transmitter occupies roughly 150-200 kHz in stereo and 60-80 kHz in mono, so 200 kHz (stereo) or 100 kHz (mono) is right.
+- **Min spacing**: The minimum distance between any two of your IEM frequencies. 1.0 MHz is a safe default. With many IEMs the app may relax this to Galaxy's own chart spacing and says so in the plan.
+- **Gain**: How much the dongle amplifies the antenna signal, in dB. Higher gain shows weaker signals, but if strong signals are nearby the dongle overloads and creates false signals of its own. 30 dB is a good start; the overload check can lower it for you.
+- **Overload (false signals)**: When the dongle receives very strong signals at high gain, its own circuits create extra signals that do not exist in the air. They look real on the chart. A tell-tale sign: they shrink much faster than real signals when you lower the gain. False signals found by the overload check are marked with a red triangle.
+- **Overload Check**: Runs one sweep at your gain and one 15 dB lower. Real signals keep roughly the same height above the noise floor; a signal whose height drops by 10 dB or more is flagged as an overload product. With 'Auto-lower gain' on, the app lowers the gain 5 dB at a time (up to 4 tries) until the check is clean, then scans at that gain.
+- **Verify Engine**: Sweeps once with rtl_power (the reference) and once with the tuner-cursor engine, then overlays them. 'Shape correlation' of 1.00 means identical; 0.8 or more with the same strong signals found by both means the engine is accurate.
+- **Other Wireless**: Frequencies of other wireless in use - handheld mics, lavs, guitar packs, another IEM system. The app keeps your IEMs at least 400 kHz from them and checks that no intermod product (yours, or from mixing with them) lands within 100 kHz of any carrier.
+- **Busy spectrum**: A frequency whose peak rose more than 10 dB above the noise floor during the scan. The app avoids putting IEMs or their intermod products on busy spectrum.
+- **Quietest channels (+Flr)**: Candidate channels ranked from quietest, mostly by peak level. '+Flr' is how far the peak rose above the noise floor: under 6 dB is clean (green), 6-10 dB is caution (yellow), 10 dB or more is busy (orange).
+- **TV channels and stations**: US TV channels are 6 MHz wide; channels 33-36 cover the AS-1200 D band (584-608 MHz). A strong digital TV station looks like a flat plateau about 5.4 MHz wide. The TV Stations lookup labels each channel with the licensed transmitters near you from the FCC database.
+- **dB and dBFS**: Levels in the app are relative decibels: every 10 dB is ten times the power. The RTL-SDR is not calibrated, so the numbers are good for comparing quiet and busy spectrum, not for absolute power. dBFS (Real-time Zoom) is relative to the dongle's full scale. rtl_power and the tuner-cursor engine use different scales, so compare dB values only within one scan.
+- **Comb of signals**: A row of evenly spaced signals. It is usually not a transmitter but a nearby switching power supply (laptop charger, LED driver, dimmer, USB hub); the spacing equals its switching frequency, and it can change when the load changes. Find the source by unplugging supplies one at a time in Live View.
+- **Status symbols**: The app uses the Astro UX status system: green circle = normal, blue ring = standby, yellow square = caution, orange diamond = serious, red triangle = critical, grey dot = off.
+- **Wireless Workbench (WWB)**: Shure Wireless Workbench is free frequency-coordination software for large multi-brand wireless setups. 'Export to WWB' writes your scan in a format it can import (Frequency Coordination > Scan Data > Import). Not needed for a small Galaxy-only rig.
 
 ## Notes
 
