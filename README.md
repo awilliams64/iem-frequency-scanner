@@ -12,6 +12,8 @@ The interface follows the [Astro UX Design System](https://www.astrouxds.com/) d
 - **Live View** (full band, about one sweep every 2 s) and **Real-time Zoom** (1.7 MHz wide, about 16-20 updates per second) with IEM channel presets and keys 1-9
 - **Overload check** before each scan, with automatic gain reduction, to flag false signals made inside the dongle
 - **Show Monitor** for show day: watches just the planned IEM channels and their backups (about one cycle a second), alerts on a lost or weak carrier or new signals beside an IEM, ranks the best backup channel right now, restarts the SDR stream on its own if it drops, and logs every alert to `monitor_*.csv`
+- **Listen** to any channel through the PC's sound output (FM stereo/mono demodulation) from Real-time Zoom or the Show Monitor, with L/R levels, a deviation meter against the AS-1200's ±15 kHz limit, stereo pilot, carrier quality, squelch and de-emphasis
+- **Keep or discard** each scan: after a scan or Live View the app asks whether to keep the recording
 - **Verify Engine**: compares the hop engine against `rtl_power` on your hardware
 - **Other wireless coordination**: keeps IEMs at least 400 kHz from listed mics and checks intermodulation against them
 - **TV station labels** from the FCC TV Query for a ZIP code, city or coordinates
@@ -25,6 +27,7 @@ The interface follows the [Astro UX Design System](https://www.astrouxds.com/) d
 - An RTL-SDR dongle (tested with the **RTL-SDR Blog V4**)
 - The RTL-SDR Blog driver release: download `Release.zip` from <https://github.com/rtlsdrblog/rtl-sdr-blog/releases> and extract it. The app uses `rtl_power.exe` and `rtl_tcp.exe` from the `x64` folder.
 - `numpy` for the live and real-time features (`pip install numpy`; the app offers to install it)
+- `sounddevice` to hear channels when listening (`pip install sounddevice`; the app offers to install it). Without it, listening still shows the meters.
 
 ## Usage
 
@@ -32,18 +35,25 @@ The interface follows the [Astro UX Design System](https://www.astrouxds.com/) d
 python iem_scanner_gui.py
 ```
 
-Keep `show_monitor.py` in the same folder.
+Keep `show_monitor.py` and `fm_listen.py` in the same folder.
 
 1. Close SDR# or any other program using the dongle.
 2. Point **rtl_power executable** at `x64\rtl_power.exe` (the app searches Documents, Downloads and Desktop).
 3. Pick the tuning band and the number of IEMs, then press **Start Scan**.
 4. Set every transmitter to the recommended **Group**, and each IEM to its channel.
+5. When the scan ends, choose **Keep** to save the recording (`scan_*.csv`) or **Discard** to delete it. The results stay on screen either way until you run or load another scan.
+
+### Listening
+
+In **Real-time Zoom**, press **▶ Listen** to hear the channel at the centre of the view; click a carrier or press 1-9 to move to another. In the **Show Monitor**, click an IEM's spectrum (or **Listen** beside a backup). The tuner then stays on that channel, so channels more than 0.6 MHz away show *paused* until you press **■ Stop**.
+
+The meters show what a bodypack can't: the **Dev** bar is the transmitter's peak deviation against the AS-1200's ±15 kHz limit (red means its input is too hot), **STEREO** appears when the 19 kHz pilot is present, **quality** is how clean the FM is (above about 20 dB is solid), and **offset** is how far the carrier sits from the channel. The audio plays without the AS-1200's expander, so it sounds more compressed and hissier than the bodypack: use it to check a channel, not to judge the mix.
 
 ### Show day
 
 Press **Show Monitor** once you have a plan. With every IEM transmitting normally, let it learn its baseline (about 8 seconds), then leave it running. Click **TX ON** on any pack you're not using so it's watched as a spare. If a channel turns orange or red, the **Backup Channels** list shows which Group-Channel is clean right now. The monitor uses the dongle, so Live View and Real-time Zoom are off while it's open.
 
-The monitor can't hear an interferer sitting right on top of a live IEM carrier; it sees what appears beside the carrier and when a carrier drops. Listening to a channel (FM demodulation) is planned and will use the same SDR session.
+The monitor can't see an interferer sitting right on top of a live IEM carrier; it sees what appears beside the carrier and when a carrier drops. Listening to the channel is the way to catch one on top: you'll hear it under or over your mix.
 
 Scan from where the receivers will be, at the time you'll use the system, with all other gear running and your own IEM transmitters off.
 
@@ -89,9 +99,18 @@ The same definitions are in the app: the **Glossary** button, the **?** next to 
 - **Comb of signals**: A row of evenly spaced signals. It is usually not a transmitter but a nearby switching power supply (laptop charger, LED driver, dimmer, USB hub); the spacing equals its switching frequency, and it can change when the load changes. Find the source by unplugging supplies one at a time in Live View.
 - **Status symbols**: The app uses the Astro UX status system: green circle = normal, blue ring = standby, yellow square = caution, orange diamond = serious, red triangle = critical, grey dot = off.
 - **Wireless Workbench (WWB)**: Shure Wireless Workbench is free frequency-coordination software for large multi-brand wireless setups. 'Export to WWB' writes your scan in a format it can import (Frequency Coordination > Scan Data > Import). Not needed for a small Galaxy-only rig.
+- **Listen (FM demodulation)**: Demodulates one channel and plays it on the PC's sound output, so you can check by ear that a channel carries your mix, is clean and isn't distorting, or hear what an interferer is (talk radio, data hiss, a hum).
+
+  In Real-time Zoom it plays the channel at the centre of the view - click a carrier or press 1-9 to move. In the Show Monitor, click an IEM's spectrum or Listen beside a backup; the tuner then stays on that channel, so channels outside its window pause until you stop.
+
+  It uses the dongle's existing stream, needs the sounddevice package (the app offers to install it), and plays without the AS-1200's expander, so it sounds more compressed and hissier than the bodypack. Use it to check, not to mix.
+- **Deviation**: FM sends audio by swinging the carrier frequency; louder audio swings it further. The Galaxy AS-1200 is specified for ±15 kHz maximum deviation. The Dev meter shows the peak swing against that limit: up to about 90 % (green) is healthy, near 100 % (yellow) is the top of the range, and over 105 % (red) means the transmitter's input is too hot - it will distort or spill into neighbouring channels. Turn the input down at the transmitter or mixer.
+- **Stereo pilot**: Stereo FM carries left + right as normal audio and left - right on a 38 kHz sub-carrier, plus a quiet 19 kHz pilot tone that tells receivers it's stereo. When the pilot is there the meters say STEREO and L and R are separate; without it (transmitter set to mono) both ears get the same audio. The Mono box forces mono, which is quieter on a weak signal.
+- **De-emphasis**: FM transmitters boost treble before sending (pre-emphasis) and receivers cut it back (de-emphasis), which lowers hiss. Galaxy doesn't publish its time constant: if voices sound harsh and splashy, use 75 µs; if they sound dull, 50 µs or Off.
+- **Squelch and quality**: Without a carrier an FM demodulator outputs loud hiss. The app measures the noise above the audio band (60-100 kHz of the demodulated signal): with a solid carrier it's almost silent, without one it's huge. Quality is that noise against the ±15 kHz deviation, in dB - above about 20 dB is solid, 10-20 dB is usable but hissy, below 10 dB the squelch mutes. Offset is how far the carrier sits from the channel centre (a few kHz is normal for an RTL-SDR's clock).
 
 ## Notes
 
 - RTL-SDR levels are uncalibrated (relative dB). They're fine for comparing quiet and busy spectrum, not for absolute power.
 - Evenly spaced combs of signals are often switching power supplies near the antenna, not over-the-air transmitters. Live View is a quick way to find the source by unplugging supplies one at a time.
-- Settings and scan recordings are saved next to the script and are excluded from the repository by `.gitignore`.
+- Settings and the scan recordings you keep are saved next to the script and are excluded from the repository by `.gitignore`.

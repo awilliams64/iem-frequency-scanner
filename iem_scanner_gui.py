@@ -43,10 +43,10 @@ import tkinter as tk
 import tkinter.font as tkfont
 from collections import defaultdict
 from functools import partial
-from typing import Any
+from typing import Any, Callable
 from tkinter import filedialog, messagebox, ttk
 
-APP_VERSION = "3.9"   # 3.0 Astro UI · 3.1 auto overload · 3.2 live/zoom · 3.3 tuner cursor + TV · 3.4 scans use tuner cursor · 3.5 retune-safe capture + verify · 3.7 QC pass · 3.8 glossary + show monitor · 3.9 merge
+APP_VERSION = "4.0"   # 3.0 Astro UI · 3.1 auto overload · 3.2 live/zoom · 3.3 tuner cursor + TV · 3.4 scans use tuner cursor · 3.5 retune-safe capture + verify · 3.7 QC pass · 3.8 glossary + show monitor · 3.9 merge · 4.0 listen (FM demod) + keep/discard scans
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 SETTINGS = os.path.join(APP_DIR, "iem_scanner_settings.json")
 
@@ -351,7 +351,7 @@ def plan_channels(scored, level, busy, n, spacing, groups=None, others=()):
         return hits
 
     if groups:
-        best = None
+        best: tuple[Any, ...] | None = None
         for relaxed in (False, True):
             sp = 0 if relaxed else spacing
             for g, chans in groups.items():
@@ -690,10 +690,38 @@ class HopSweeper:
             end = self.total - (self.total % 2)
             return bytes(self.buf[end - nbytes - self.base:end - self.base])
 
+    def read_from(self, pos, max_bytes, timeout=1.0):
+        """Continuous reader (FM listening): IQ from absolute stream offset
+        `pos` onward, up to max_bytes, waiting up to `timeout` for some.
+        Returns (data, next_pos, gap) - gap is True if the ring buffer had
+        already dropped data at pos (the reader fell behind)."""
+        pos -= pos % 2
+        deadline = time.time() + timeout
+        with self.cv:
+            while self.total - pos < 2 and self.err is None and self.alive:
+                left = deadline - time.time()
+                if left <= 0:
+                    return b"", pos, False
+                self.cv.wait(timeout=left)
+            if self.err:
+                raise OSError(self.err)
+            if not self.alive:
+                raise OSError("stream closed")
+            gap = pos < self.base
+            if gap:
+                pos = self.base + (self.base % 2)
+            end = min(self.total, pos + max_bytes)
+            end -= (end - pos) % 2
+            return bytes(self.buf[pos - self.base:end - self.base]), end, gap
+
     def hop(self, center_mhz):
         """One hop -> (list of bin freqs in Hz, list of dB)."""
+        return self.spectrum(self.capture(center_mhz), center_mhz)
+
+    def spectrum(self, raw, center_mhz):
+        """Averaged FFT of a captured block -> (bin freqs in Hz, dB), the
+        +/-HALF MHz around center_mhz."""
         np = self.np
-        raw = self.capture(center_mhz)
         iq = np.frombuffer(raw, dtype=np.uint8).astype(np.float32)
         iq = (iq - 127.4) / 128.0
         z = (iq[0::2] + 1j * iq[1::2]).reshape(-1, self.NFFT)
@@ -912,7 +940,7 @@ def waterfall_matrix(sweeps, low, high, W, H, floor, span=30.0):
     for _, d in swp:
         vals = []
         for i, j in cols:
-            best = None
+            best: float | None = None
             for k in range(i, j):
                 v = d.get(allf[k])
                 if v is not None and (best is None or v > best):
@@ -1154,6 +1182,48 @@ GLOSSARY = [
      "multi-brand wireless setups. 'Export to WWB' writes your scan in a format it "
      "can import (Frequency Coordination > Scan Data > Import). Not needed for a "
      "small Galaxy-only rig."),
+    ("listen", "Listen (FM demodulation)",
+     "Hear a channel through the PC: Real-time Zoom or the Show Monitor, Listen.",
+     "Demodulates one channel and plays it on the PC's sound output, so you can "
+     "check by ear that a channel carries your mix, is clean and isn't distorting, "
+     "or hear what an interferer is (talk radio, data hiss, a hum).\n\n"
+     "In Real-time Zoom it plays the channel at the centre of the view - click a "
+     "carrier or press 1-9 to move. In the Show Monitor, click an IEM's spectrum or "
+     "Listen beside a backup; the tuner then stays on that channel, so channels "
+     "outside its window pause until you stop.\n\n"
+     "It uses the dongle's existing stream, needs the sounddevice package (the app "
+     "offers to install it), and plays without the AS-1200's expander, so it sounds "
+     "more compressed and hissier than the bodypack. Use it to check, not to mix."),
+    ("deviation", "Deviation",
+     "How far FM swings the carrier; the AS-1200's limit is ±15 kHz. Over 100 % distorts.",
+     "FM sends audio by swinging the carrier frequency; louder audio swings it "
+     "further. The Galaxy AS-1200 is specified for ±15 kHz maximum deviation. The "
+     "Dev meter shows the peak swing against that limit: up to about 90 % (green) "
+     "is healthy, near 100 % (yellow) is the top of the range, and over 105 % "
+     "(red) means the transmitter's input is too hot - it will distort or spill "
+     "into neighbouring channels. Turn the input down at the transmitter or mixer."),
+    ("pilot", "Stereo pilot",
+     "A 19 kHz tone that marks a stereo signal; with it the app decodes left and right.",
+     "Stereo FM carries left + right as normal audio and left - right on a 38 kHz "
+     "sub-carrier, plus a quiet 19 kHz pilot tone that tells receivers it's "
+     "stereo. When the pilot is there the meters say STEREO and L and R are "
+     "separate; without it (transmitter set to mono) both ears get the same audio. "
+     "The Mono box forces mono, which is quieter on a weak signal."),
+    ("deemph", "De-emphasis",
+     "Treble cut that undoes the transmitter's treble boost; try 50 or 75 µs.",
+     "FM transmitters boost treble before sending (pre-emphasis) and receivers cut "
+     "it back (de-emphasis), which lowers hiss. Galaxy doesn't publish its time "
+     "constant: if voices sound harsh and splashy, use 75 µs; if they sound dull, "
+     "50 µs or Off."),
+    ("squelch", "Squelch and quality",
+     "Mutes the output when there's no usable carrier. Quality = how clean FM is.",
+     "Without a carrier an FM demodulator outputs loud hiss. The app measures the "
+     "noise above the audio band (60-100 kHz of the demodulated signal): with a "
+     "solid carrier it's almost silent, without one it's huge. Quality is that "
+     "noise against the ±15 kHz deviation, in dB - above about 20 dB is solid, "
+     "10-20 dB is usable but hissy, below 10 dB the squelch mutes. Offset is how "
+     "far the carrier sits from the channel centre (a few kHz is normal for an "
+     "RTL-SDR's clock)."),
 ]
 GLOSS = {k: (t, s, d) for k, t, s, d in GLOSSARY}
 # widget texts in the UI -> glossary key (for hover help)
@@ -1167,6 +1237,8 @@ UI_HELP = {
     "Number of IEMs": "imd", "Tuning band": "group",
     "Peak": "peak", "Average": "average", "IEM": "group", "IMD": "imd",
     "Live": "live", "Other": "other", "False": "overload",
+    "▶ Listen": "listen", "De-emphasis": "deemph", "Mono": "pilot",
+    "Squelch": "squelch", "Volume": "listen",
 }
 
 
@@ -1301,13 +1373,19 @@ class App(tk.Tk):
         self._gloss_select: Any = None
         self.rt: Any = None
         self.monitor: Any = None  # Show Monitor window (show_monitor.py)
+        self.zlisten: Any = None  # fm_listen.Listener while listening in zoom
+        self.scan_mem: Any = None # (path, bins, sweeps): results survive a discarded file
+        self.closing = False
+        self._keep_win: Any = None
+        self.zaudio: Any = None   # sound output, opened on first listen
+        self.listen_bar: Any = None
         self.wf_img = None
         self.proc_log = []
 
         self._fonts()
         self._style()
         self._build()
-        self._attach_help(self)
+        self.attach_help(self)
         self.load_settings()
         if not self.rtl_var.get() or not os.path.isfile(self.rtl_var.get()):
             self.rtl_var.set(find_rtl_power())
@@ -1589,15 +1667,16 @@ class App(tk.Tk):
                                  font=F["tiny"])
         self.prog_lbl.grid(row=row[0], column=0, columnspan=2, sticky="w", padx=14)
         row[0] += 1
-        tools = (("Overload Check", self.overload_check),
-                 ("Verify Engine", self.verify_engine),
-                 ("Other Wireless", self.edit_others),
-                 ("TV Stations", self.edit_tv),
-                 ("Preset Channels", self.load_channels),
-                 ("Load Scan CSV", self.load_csv),
-                 ("Export to WWB", self.export_wwb),
-                 ("Show Monitor", self.open_monitor),
-                 ("Glossary", self.open_glossary))
+        tools: tuple[tuple[str, Callable[[], Any]], ...] = (
+            ("Overload Check", self.overload_check),
+            ("Verify Engine", self.verify_engine),
+            ("Other Wireless", self.edit_others),
+            ("TV Stations", self.edit_tv),
+            ("Preset Channels", self.load_channels),
+            ("Load Scan CSV", self.load_csv),
+            ("Export to WWB", self.export_wwb),
+            ("Show Monitor", self.open_monitor),
+            ("Glossary", self.open_glossary))
         for k, (text, cmd) in enumerate(tools):
             btn = ttk.Button(b, text=text, command=cmd)
             col = k % 2
@@ -1890,8 +1969,11 @@ class App(tk.Tk):
             pass
 
     def on_close(self):
+        self.closing = True
         for step in (self.save_settings,
                      lambda: self.monitor is not None and self.monitor.close(),
+                     self._zoom_listen_stop,
+                     lambda: self.zaudio is not None and self.zaudio.close(),
                      lambda: self.live_on and self.stop_live(quiet=True),
                      lambda: self.zoom_on and self.stop_zoom(quiet=True),
                      lambda: (self.proc and self.proc.poll() is None
@@ -1965,7 +2047,7 @@ class App(tk.Tk):
         o.tag_bind(tag, "<Enter>", lambda e: o.config(cursor="hand2"))
         o.tag_bind(tag, "<Leave>", lambda e: o.config(cursor="arrow"))
 
-    def _attach_help(self, w):
+    def attach_help(self, w):
         """Hover tips on setup labels, checkboxes and buttons named in UI_HELP."""
         for ch in w.winfo_children():
             try:
@@ -1974,7 +2056,7 @@ class App(tk.Tk):
                 text = None
             if isinstance(text, str) and text in UI_HELP:
                 Tooltip(ch, GLOSS[UI_HELP[text]][1], self.F["small"])
-            self._attach_help(ch)
+            self.attach_help(ch)
 
     def open_glossary(self, key=None):
         win = getattr(self, "_gloss_win", None)
@@ -2057,6 +2139,76 @@ class App(tk.Tk):
         win.minsize(700, 420)
 
     # ---- dialogs --------------------------------------------------------
+    # ---- keep or discard a finished scan ----------------------------------
+    def offer_keep(self, path):
+        """Ask whether to keep a scan file the app just wrote (Keep is the
+        default - Enter, Esc or closing the box keep it). Discarding deletes
+        the CSV; the results on screen stay until another scan is loaded."""
+        if self.closing or not path or not os.path.exists(path):
+            return
+        name = os.path.basename(path)
+        if not name.startswith("scan_"):
+            return                                  # only files this app made
+        size = os.path.getsize(path)
+        n = (self.result["sweeps"] if path == self.scan_csv and self.result
+             else None)
+        if size == 0 or (path == self.scan_csv and not self.result and not n):
+            try:                                    # nothing in it - just tidy up
+                os.remove(path)
+                self.status(f"{name} had no sweeps - removed", "standby")
+            except OSError:
+                pass
+            return
+        if self._keep_win is not None:
+            try:
+                self._keep_win.destroy()
+            except tk.TclError:
+                pass
+        win = self._dialog("Keep this scan?")
+        self._keep_win = win
+        F = self.F
+        body = tk.Frame(win, bg=A["surface"])
+        body.pack(fill="both", expand=True, padx=18, pady=14)
+        sz = f"{size / 1e6:.1f} MB" if size >= 1e6 else f"{size / 1e3:.0f} kB"
+        info = f"{name}\n{sz}" + (f"  ·  {n} sweeps" if n else "")
+        tk.Label(body, text=info, bg=A["surface"], fg=A["text"], font=F["mono"],
+                 justify="left").pack(anchor="w")
+        tk.Label(body, text="Keep it to reload, compare or export later. If you discard "
+                 "it, the file is deleted; the results stay on screen until you run "
+                 "or load another scan.", bg=A["surface"], fg=A["text2"], font=F["small"],
+                 wraplength=380, justify="left").pack(anchor="w", pady=(8, 12))
+        row = tk.Frame(body, bg=A["surface"])
+        row.pack(anchor="e")
+
+        def done(keep):
+            self._keep_win = None
+            win.destroy()
+            if keep:
+                self.status(f"Kept {name}", "normal")
+                return
+            try:
+                os.remove(path)
+                self.status(f"Discarded {name}", "standby")
+            except OSError as e:
+                self.status(f"Could not delete {name}: {e}", "caution")
+            self.show_results()
+
+        ttk.Button(row, text="Discard", command=lambda: done(False)).pack(side="left",
+                                                                         padx=(0, 8))
+        keep = ttk.Button(row, text="Keep", style="Primary.TButton",
+                          command=lambda: done(True))
+        keep.pack(side="left")
+        win.bind("<Return>", lambda e: done(True))
+        win.bind("<Escape>", lambda e: done(True))
+        win.protocol("WM_DELETE_WINDOW", lambda: done(True))
+        win.resizable(False, False)
+        win.update_idletasks()                      # centre it over the app
+        x = self.winfo_rootx() + (self.winfo_width() - win.winfo_reqwidth()) // 2
+        y = self.winfo_rooty() + (self.winfo_height() - win.winfo_reqheight()) // 3
+        win.geometry(f"+{max(0, x)}+{max(0, y)}")
+        win.lift()
+        keep.focus_force()
+
     def _dialog(self, title):
         win = tk.Toplevel(self, bg=A["surface"])
         win.title(title)
@@ -2177,11 +2329,12 @@ class App(tk.Tk):
         bar.pack(fill="x", padx=14, pady=(0, 12))
         btn = ttk.Button(bar, text="Look Up", style="Primary.TButton")
         btn.pack(side="right")
-        ttk.Button(bar, text="Clear Labels", command=lambda: clear()).pack(side="left")
-        ttk.Button(bar, text="Open FCC Page", command=lambda: open_page()).pack(
-            side="left", padx=(8, 0))
-        ttk.Button(bar, text="Paste Results", command=lambda: paste()).pack(
-            side="left", padx=(8, 0))
+        clear_btn = ttk.Button(bar, text="Clear Labels")
+        clear_btn.pack(side="left")
+        page_btn = ttk.Button(bar, text="Open FCC Page")
+        page_btn.pack(side="left", padx=(8, 0))
+        paste_btn = ttk.Button(bar, text="Paste Results")
+        paste_btn.pack(side="left", padx=(8, 0))
         ttk.Button(bar, text="Close", command=win.destroy).pack(side="right", padx=8)
 
         def show(res, label):
@@ -2317,6 +2470,9 @@ class App(tk.Tk):
             self.show_results()
 
         btn.config(command=lookup)
+        clear_btn.config(command=clear)
+        page_btn.config(command=open_page)
+        paste_btn.config(command=paste)
         e.bind("<Return>", lambda ev: lookup())
         if self.tv:
             show(self.tv, f"{self.tv_loc} (saved)")
@@ -2566,6 +2722,7 @@ class App(tk.Tk):
         else:
             self.status(f"Scan complete: {os.path.basename(self.scan_csv)} "
                         f"({self.result['sweeps']} sweeps)", "normal")
+        self.after(300, partial(self.offer_keep, self.scan_csv))
 
     def stop_scan(self):
         self.user_stopped = True
@@ -2855,8 +3012,13 @@ class App(tk.Tk):
             with self.live_lock:
                 bins = dict(self.live_bins)
                 self.sweeps = []
-        else:
+        elif os.path.exists(self.scan_csv):
             bins, self.sweeps = load_rtl_power(self.scan_csv)
+            self.scan_mem = (self.scan_csv, bins, self.sweeps)
+        elif self.scan_mem and self.scan_mem[0] == self.scan_csv:
+            _, bins, self.sweeps = self.scan_mem      # file was discarded
+        else:
+            bins, self.sweeps = {}, []
         mode = self.mode_var.get()
         chans = self.channels if mode == MODE_CUSTOM else None
         self.result = analyze(bins, p["low"], p["high"], p["slot"], 0.025,
@@ -2987,7 +3149,9 @@ class App(tk.Tk):
             o.insert("end", f"{c:8.3f} {pk:6.1f} {d:+5.1f}  ")
             o.insert("end", f"{gc_labels(c, self.groups)}\n", "dim")
         o.insert("end", f"\nNoise floor {r['floor']:.1f} dB  ·  {r['sweeps']} sweeps\n"
-                        f"{os.path.basename(self.scan_csv)}\n", "dim")
+                        f"{os.path.basename(self.scan_csv)}"
+                        f"{'' if self.live_on or os.path.exists(self.scan_csv) else '  (discarded)'}\n",
+                 "dim")
         if r["sweeps"] < 10:
             self._sym(o, "caution")
             o.insert("end", " Few sweeps - longer scans catch intermittent signals\n",
@@ -3428,9 +3592,11 @@ class App(tk.Tk):
             elif not quiet:
                 self.status(f"Scan stopped by user ({n} sweeps kept)", "caution")
         elif not quiet:
-            self.status(f"Live view stopped ({n} sweeps saved to "
+            self.status(f"Live view stopped ({n} sweeps recorded to "
                         f"{os.path.basename(self.scan_csv)})", "standby")
         self.after(400, self.reanalyze)
+        if not self.closing:
+            self.after(700, partial(self.offer_keep, self.scan_csv))
 
     def _live_tick(self):
         if not self.live_on:
@@ -3664,6 +3830,57 @@ class App(tk.Tk):
         self.update_monitors()
         self.status("Show monitor closed", "standby")
 
+    # ---- listening in Real-time Zoom (fm_listen.py) -------------------------
+    def _listen_bar(self):
+        if self.listen_bar is None:
+            try:
+                import fm_listen
+            except ImportError:
+                return None
+            self.listen_bar = fm_listen.ListenPanel(
+                self._spec_card, A, self.F, self.toggle_zoom_listen,
+                lambda o: self.zlisten and self.zlisten.set_options(o),
+                hint="Hear the channel at the centre of the view\n"
+                     "(click a carrier or press 1-9 to move)", stacked=True)
+            self.attach_help(self.listen_bar)
+        return self.listen_bar
+
+    def toggle_zoom_listen(self):
+        if self.zlisten:
+            self._zoom_listen_stop()
+            self.status("Stopped listening", "standby")
+            return
+        rt = self.rt
+        sw = rt.get("sw") if rt else None
+        if not rt or not sw or not sw.sock or "valid_from" not in rt:
+            self.status("Wait for the zoom view to connect, then press Listen", "caution")
+            return
+        import fm_listen
+        if self.zaudio is None:
+            self.zaudio = fm_listen.open_audio(self)
+            if not self.zaudio.ok:
+                self.status(f"No sound output ({self.zaudio.why}) - meters only",
+                            "caution")
+        c = rt["center"]
+        self.zlisten = fm_listen.Listener(self.np, sw, (c + self.RT_OFF) * 1e6, c * 1e6,
+                                          rt["valid_from"], self.zaudio,
+                                          self.listen_bar.options())
+        self.listen_bar.set_listening(True, f"{c:.3f} MHz (view centre)")
+        self.status(f"Listening to {c:.3f} MHz - click another carrier or press 1-9 "
+                    "to move", "normal")
+        self.zoom_static()
+
+    def _zoom_listen_stop(self):
+        lis, self.zlisten = self.zlisten, None
+        if lis:
+            lis.stop()
+            if self.listen_bar is not None:
+                self.listen_bar.set_listening(
+                    False, "Hear the channel at the centre of the view\n"
+                           "(click a carrier or press 1-9 to move)")
+            if self.rt:
+                self.zoom_static()
+
     def _need_numpy(self):
         if self.np is not None:
             return True
@@ -3856,9 +4073,14 @@ class App(tk.Tk):
             w.destroy()
         if not self.zoom_on:
             bar.pack_forget()
+            if self.listen_bar is not None:
+                self.listen_bar.pack_forget()
             return
         if not bar.winfo_ismapped():
             bar.pack(fill="x", before=self._spec_card.body)
+        lb = self._listen_bar()
+        if lb is not None and not lb.winfo_ismapped():
+            lb.pack(fill="x", before=self._spec_card.body)
         cen = self.rt["center"] if self.rt else None
         F = self.F
         left = tk.Frame(bar, bg=A["surface"])
@@ -3944,11 +4166,16 @@ class App(tk.Tk):
                 rt["valid_from"] = sw.tune(center + self.RT_OFF)
             except OSError:
                 pass
+            if self.zlisten:
+                self.zlisten.retune((center + self.RT_OFF) * 1e6, center * 1e6,
+                                    rt["valid_from"])
+                self.listen_bar.set_listening(True, f"{center:.3f} MHz (view centre)")
         self.mode_tag.config(text=f"● REAL-TIME {center:.3f} ±0.85 MHz")
         self.zoom_static()
         self.show_preset_bar()
 
     def stop_zoom(self, quiet=False):
+        self._zoom_listen_stop()
         rt = self.rt
         self.zoom_on = False
         self.rt = None
@@ -4023,6 +4250,11 @@ class App(tk.Tk):
             rt["yhi"] = hi_ if rt["yhi"] is None else max(hi_, rt["yhi"] * 0.99 + hi_ * 0.01)
             rt["f"], rt["db"] = f, db
             rt["frames"] += 1
+            if self.zlisten and rt["frames"] % 3 == 0:
+                if self.zlisten.err:
+                    self._zoom_listen_stop()
+                else:
+                    self.listen_bar.show(self.zlisten.meters)
             now = time.time()
             if now - rt["t0"] >= 1:
                 rt["fps"] = rt["frames"] / (now - rt["t0"])
@@ -4089,6 +4321,13 @@ class App(tk.Tk):
                       font=F["tiny"])
         c.create_line(X(rt["center"]), T, X(rt["center"]), B, fill=A["muted"],
                       dash=(2, 4))
+        if self.zlisten:              # what the demodulator's channel filter passes
+            import fm_listen
+            hw = fm_listen.CHAN_HALF_HZ / 1e6
+            for e in (rt["center"] - hw, rt["center"] + hw):
+                c.create_line(X(e), T, X(e), B, fill=self.GOOD, dash=(4, 3))
+            c.create_text(X(rt["center"]), B - 4, anchor="s", text="LISTENING",
+                          fill=self.GOOD, font=F["tiny"])
         if self.groups:
             for chans in self.groups.values():
                 for f in chans:

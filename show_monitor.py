@@ -24,10 +24,12 @@ Limits: an RTL-SDR can't see an interferer sitting right on top of a live
 FM carrier - only what shows up beside it, or a carrier that drops. Levels
 are relative dB, not calibrated.
 
-Demodulation (planned): MonitorEngine is the only thing that drives the
-tuner. A "listen" mode will park it on one channel (tune to f + offset and
-stop hopping) and hand the continuous IQ from HopSweeper.latest() to an FM
-demodulator - the same rtl_tcp session, so nothing else has to change.
+Listening: click an IEM's spectrum (or Listen beside a backup) to hear it.
+MonitorEngine is the only thing that drives the tuner, so it parks on that
+channel (tuned PARK_OFF above it) instead of hopping, keeps reporting every
+target inside the same window, and fm_listen.Listener demodulates the
+continuous IQ from the same rtl_tcp session. Channels outside the window
+show "paused" until listening stops.
 """
 import collections
 import csv
@@ -41,10 +43,13 @@ from functools import partial
 from typing import Any
 from tkinter import ttk
 
+import fm_listen
+
 BIN_HZ = 12500
 WIN_K = 24                  # window = +/-24 bins = +/-300 kHz around a target
 HOP_REACH = 0.6             # MHz: |target - hop centre| <= this keeps the window in the hop
 DC_KEEP_OUT = 0.05          # MHz: keep carriers off the hop centre (DC is interpolated)
+PARK_OFF = 0.3              # MHz: listening tunes this far above the channel
 CARRIER_K = 2               # +/-25 kHz: where the carrier peak is measured
 BACKUP_K = 8                # +/-100 kHz: what counts as a backup channel's slot
 LEARN_CYCLES = 8            # baseline = median of the first cycles ...
@@ -56,6 +61,14 @@ IMD_GUARD = 0.1             # MHz
 # ---------------------------------------------------------------------------
 # Pure logic (no Tk) - easy to test
 # ---------------------------------------------------------------------------
+def scale(v, v0, v1, p0, p1, clamp=False):
+    """Map v from [v0, v1] onto pixels [p0, p1] (optionally clamping v first).
+    Bound per row with functools.partial so the drawing loops build no closures."""
+    if clamp:
+        v = min(max(v, min(v0, v1)), max(v0, v1))
+    return p0 + (p1 - p0) * (v - v0) / (v1 - v0)
+
+
 class Target:
     """One frequency the monitor watches."""
 
@@ -289,34 +302,64 @@ class MonitorEngine:
         for t in targets:
             self.by_mhz[t.mhz].append(t)
         self.alive = True
+        self.park_req: float | None = None    # MHz to park on (listening), set by the UI
 
     def run(self, proc):
-        np = self.np
         try:
             self.sw.connect(proc)
             self.q.put(("connected", None))
             while self.alive:
+                if self.park_req is not None:
+                    self._park(self.park_req)
+                    continue
                 t0 = time.time()
-                cycle = {}
+                cycle: dict[str, Any] = {}
                 for c, grp in self.hops:
-                    if not self.running():   # stop() runs on another thread
-                        return
+                    if not self.running() or self.park_req is not None:
+                        break
                     freqs, db = self.sw.hop(c)
-                    f = np.asarray(freqs, dtype=np.int64)
-                    d = np.asarray(db, dtype=np.float32)
-                    floor = float(np.percentile(d, 10))
-                    for mhz in grp:
-                        k0 = int(np.argmin(np.abs(f - int(round(mhz * 1e6)))))
-                        lo, hi = k0 - WIN_K, k0 + WIN_K + 1
-                        if lo < 0 or hi > len(d):
-                            continue
-                        for t in self.by_mhz[mhz]:
-                            cycle[t.name] = (d[lo:hi].copy(), floor)
-                if self.alive:
-                    self.q.put(("cycle", (cycle, time.time() - t0)))
+                    self._windows(freqs, db, grp, cycle)
+                else:
+                    if self.running():
+                        self.q.put(("cycle", (cycle, time.time() - t0)))
         except OSError as e:
             if self.alive:
                 self.q.put(("error", str(e)))
+
+    def _windows(self, freqs, db, grp, cycle):
+        """Cut the +/-WIN_K bin window around each target out of a hop."""
+        np = self.np
+        f = np.asarray(freqs, dtype=np.int64)
+        d = np.asarray(db, dtype=np.float32)
+        floor = float(np.percentile(d, 10))
+        for mhz in grp:
+            k0 = int(np.argmin(np.abs(f - int(round(mhz * 1e6)))))
+            lo, hi = k0 - WIN_K, k0 + WIN_K + 1
+            if lo < 0 or hi > len(d):
+                continue
+            for t in self.by_mhz[mhz]:
+                cycle[t.name] = (d[lo:hi].copy(), floor)
+
+    def _park(self, mhz):
+        """Listening: sit on one channel (tuned PARK_OFF above it, so DC is
+        out of the way) for the FM demodulator, and keep reporting every
+        target that fits in the same window so their alerts keep working."""
+        lo = round(round((mhz + PARK_OFF) / (BIN_HZ / 1e6)) * (BIN_HZ / 1e6), 4)
+        vf = self.sw.tune(lo)
+        grp = [f for f in self.by_mhz
+               if abs(f - lo) <= HOP_REACH and abs(f - lo) >= DC_KEEP_OUT]
+        self.q.put(("parked", (mhz, lo, vf)))
+        last = time.time()
+        while self.running() and self.park_req == mhz:
+            time.sleep(0.5)
+            raw = self.sw.latest(self.sw.cap, vf)
+            if raw is not None:
+                cycle: dict[str, Any] = {}
+                freqs, db = self.sw.spectrum(raw, lo)
+                self._windows(freqs, db, grp, cycle)
+                now = time.time()
+                self.q.put(("cycle", (cycle, now - last)))
+                last = now
 
     def running(self):
         return self.alive
@@ -376,6 +419,10 @@ class ShowMonitor(tk.Toplevel):
         self.started = time.time()
         self.last_cycle = None
         self.sdr_state = "connecting"   # connecting/running/restarting/error
+        self.listen_t: Target | None = None     # channel being listened to
+        self.listener: fm_listen.Listener | None = None
+        self.audio: Any = None
+        self.seen: dict[str, float] = {}         # target name -> last time measured
         stamp = time.strftime("%Y%m%d_%H%M%S")
         self.csv_path: str | None = os.path.join(deps.APP_DIR, f"monitor_{stamp}.csv")
         self._csv_header()
@@ -404,6 +451,7 @@ class ShowMonitor(tk.Toplevel):
         self.sdr_state = "connecting"
 
     def _stop_stream(self):
+        self._stop_listener()
         if self.engine:
             self.engine.stop()
             self.engine = None
@@ -439,6 +487,9 @@ class ShowMonitor(tk.Toplevel):
     def close(self):
         self.closing = True
         self._stop_stream()
+        if self.audio:
+            self.audio.close()
+            self.audio = None
         self.app.monitor_closed()
         self.destroy()
 
@@ -452,6 +503,10 @@ class ShowMonitor(tk.Toplevel):
                 if kind == "connected":
                     self.sdr_state = "running"
                     self.log("SDR connected", "normal")
+                    if self.listen_t and self.engine:      # after a restart
+                        self.engine.park_req = self.listen_t.mhz
+                elif kind == "parked":
+                    self._parked(*data)
                 elif kind == "error":
                     self._restart(data)
                 elif kind == "cycle":
@@ -463,11 +518,16 @@ class ShowMonitor(tk.Toplevel):
                 and time.time() - self.last_cycle > 10):
             self.last_cycle = None
             self._restart("no data for 10 s")
+        if self.listen_t:
+            lis = self.listener
+            self.lpanel.show(lis.meters if lis else None)
         self._draw_banner()
         self.after(200, self._poll)
 
     def _on_cycle(self, cycle, secs):
         self.last_cycle = time.time()
+        for n in cycle:
+            self.seen[n] = self.last_cycle
         self.cycle_s = secs if self.cycle_s is None else self.cycle_s * 0.8 + secs * 0.2
         was_learning = self.an.learning
         changes = self.an.update(self.np, cycle)
@@ -482,6 +542,71 @@ class ShowMonitor(tk.Toplevel):
                     self._beep()
             self._event(t.name, t.mhz, new, text)
         self._redraw()
+
+    # ---- listening ----------------------------------------------------------
+    def listen(self, t, _e=None):
+        """Toggle listening to target t (click again, or ■ Stop, to resume hopping)."""
+        if self.listen_t is t:
+            self.stop_listening()
+            return
+        if self.audio is None:
+            self.audio = fm_listen.open_audio(self)
+            if not self.audio.ok:
+                self.log(f"No sound output ({self.audio.why}) - showing meters only",
+                         "caution")
+        self._stop_listener()
+        self.listen_t = t
+        self.lpanel.set_listening(True, f"{t.name}  {t.gc}  {t.mhz:.3f} MHz",
+                                  "tuning…")
+        if self.engine:
+            self.engine.park_req = t.mhz
+        self.log(f"Listening to {t.name} {t.mhz:.3f} - channels outside "
+                 f"±{HOP_REACH:.1f} MHz are paused", "standby")
+        self._redraw()
+
+    def stop_listening(self):
+        if not self.listen_t:
+            return
+        t = self.listen_t
+        self.listen_t = None
+        self._stop_listener()
+        if self.engine:
+            self.engine.park_req = None
+        self.lpanel.set_listening(False, "Click an IEM's spectrum (or Listen beside "
+                                  "a backup) to hear it")
+        self.log(f"Stopped listening to {t.name} - hopping all channels again", "standby")
+        self._redraw()
+
+    def _toggle_listen_btn(self):
+        if self.listen_t:
+            self.stop_listening()
+        else:
+            iems = [t for t in self.targets if t.kind == "iem"]
+            if iems:
+                self.listen(iems[0])
+
+    def _parked(self, mhz, lo, vf):
+        t = self.listen_t
+        if not t or abs(t.mhz - mhz) > 1e-6 or not self.engine:
+            return
+        self._stop_listener()
+        self.listener = fm_listen.Listener(self.np, self.engine.sw, lo * 1e6,
+                                           mhz * 1e6, vf, self.audio,
+                                           self.lpanel.options())
+        self.lpanel.set_listening(True, f"{t.name}  {t.gc}  {t.mhz:.3f} MHz")
+
+    def _stop_listener(self):
+        if self.listener:
+            self.listener.stop()
+            self.listener = None
+
+    def _listen_opts(self, opts):
+        if self.listener:
+            self.listener.set_options(opts)
+
+    def paused(self, t):
+        """True while listening and t hasn't been measured for a few seconds."""
+        return bool(self.listen_t) and time.time() - self.seen.get(t.name, 0) > 3
 
     # ---- logging ------------------------------------------------------------
     def _csv_header(self):
@@ -579,6 +704,14 @@ class ShowMonitor(tk.Toplevel):
         txt.pack(side="left", fill="x", expand=True)
         self.ban_sub.config(wraplength=520, justify="left")
 
+        lp = tk.Frame(self, bg=A["base_header"])
+        lp.pack(fill="x", padx=8, pady=(8, 0))
+        self.lpanel = fm_listen.ListenPanel(
+            lp, A, F, self._toggle_listen_btn, self._listen_opts,
+            hint="Click an IEM's spectrum (or Listen beside a backup) to hear it")
+        self.lpanel.pack(fill="x", padx=1, pady=1)
+        self.app.attach_help(self.lpanel)
+
         main = tk.PanedWindow(self, orient="vertical", bg=A["base"], sashwidth=8, bd=0)
         main.pack(fill="both", expand=True, padx=8, pady=8)
         iem = self.d.Card(main, "IEM Channels", F)
@@ -662,6 +795,9 @@ class ShowMonitor(tk.Toplevel):
             sub += f"  ·  cycle {self.cycle_s:.1f} s"
         if self.csv_path:
             sub += f"  ·  logging to {os.path.basename(self.csv_path)}"
+        if self.listen_t:
+            sub += (f"  ·  LISTENING to {self.listen_t.name} {self.listen_t.mhz:.3f}"
+                    " - channels outside its window are paused")
         best = self.an.ranked_backups()
         if best and not self.an.learning:
             t, _ = best[0]
@@ -693,6 +829,9 @@ class ShowMonitor(tk.Toplevel):
             ym = (y0 + y1) / 2
             c.create_rectangle(4, y0, W - 4, y1, fill=A["surface"], outline=A["base_header"])
             st = s["status"] if t.tx_on else "off"
+            paused = self.paused(t)
+            if paused:
+                st = "off"
             self.d.draw_status(c, 24, ym, st, 18)
             c.create_text(44, y0 + 8, anchor="nw", text=f"{t.name}  {t.gc}",
                           fill=A["text"], font=F["h"])
@@ -707,6 +846,8 @@ class ShowMonitor(tk.Toplevel):
             c.tag_bind(tag, "<Enter>", lambda e: c.config(cursor="hand2"))
             c.tag_bind(tag, "<Leave>", lambda e: c.config(cursor=""))
             txt = s["text"] if t.tx_on else (f"Spare: {s['text']}" if s["text"] else "Spare")
+            if paused:
+                txt = "Paused while listening to another channel"
             c.create_text(250, y0 + 8, anchor="nw", text=txt, width=sx0 - 262,
                           fill=A[st] if st in ("caution", "serious", "critical") else A["text2"],
                           font=F["bold"])
@@ -727,15 +868,18 @@ class ShowMonitor(tk.Toplevel):
                     lab += f"   ·   beside it {s['guard']:+.0f} dB"
                 c.create_text(bx0, by - 3, anchor="sw", text=lab, fill=A["placeholder"],
                               font=F["tiny"])
-            # mini spectrum
+            # mini spectrum (click it to listen)
             w = s["win"]
-            c.create_rectangle(sx0, y0 + 4, sx1, y1 - 4, fill=A["base"], outline=A["muted"])
+            on = self.listen_t is t
+            stag = f"sp{i}"
+            c.create_rectangle(sx0, y0 + 4, sx1, y1 - 4, fill=A["base"],
+                               outline=A["normal"] if on else A["muted"],
+                               width=2 if on else 1, tags=stag)
             if w is not None:
                 lo_db, hi_db = -5.0, max(40.0, float(w.max()) + 3)
                 n = len(w)
-                X = lambda k: sx0 + 2 + (sx1 - sx0 - 4) * k / (n - 1)
-                Y = lambda v: (y1 - 6) - (y1 - y0 - 12) * (min(max(v, lo_db), hi_db) - lo_db) \
-                    / (hi_db - lo_db)
+                X = partial(scale, v0=0, v1=n - 1, p0=sx0 + 2, p1=sx1 - 2)
+                Y = partial(scale, v0=lo_db, v1=hi_db, p0=y1 - 6, p1=y0 + 6, clamp=True)
                 if t.tx_on:                      # ignored zone
                     ex = self.an.excl_khz * 1000 / BIN_HZ
                     c.create_rectangle(X(WIN_K - ex), y0 + 5, X(WIN_K + ex), y1 - 5,
@@ -757,6 +901,12 @@ class ShowMonitor(tk.Toplevel):
                     pts += [X(k), Y(float(w[k]))]
                 c.create_line(*pts, fill=A["interactive"], width=1.5)
                 c.create_line(X(WIN_K), y0 + 5, X(WIN_K), y1 - 5, fill=A["muted"])
+            c.create_text(sx1 - 4, y0 + 7, anchor="ne", tags=stag,
+                          text="■ STOP" if on else "▶ LISTEN",
+                          fill=A["normal"] if on else A["interactive"], font=F["tiny"])
+            c.tag_bind(stag, "<Button-1>", partial(self.listen, t))
+            c.tag_bind(stag, "<Enter>", lambda e: c.config(cursor="hand2"))
+            c.tag_bind(stag, "<Leave>", lambda e: c.config(cursor=""))
             c.create_text(sx0 + 3, y1 - 5, anchor="sw", text="-300", fill=A["placeholder"],
                           font=F["tiny"])
             c.create_text(sx1 - 3, y1 - 5, anchor="se", text="+300 kHz",
@@ -772,8 +922,8 @@ class ShowMonitor(tk.Toplevel):
                               "· blue carrier · orange beside")
                 if len(hist) > 1:
                     t_end = hist[-1][0]
-                    HX = lambda tt: hx1 - 2 - (hx1 - hx0 - 4) * (t_end - tt) / span
-                    HY = lambda v: (y1 - 6) - (y1 - y0 - 12) * (min(max(v, -10), 50) + 10) / 60
+                    HX = partial(scale, v0=t_end - span, v1=t_end, p0=hx0 + 2, p1=hx1 - 2)
+                    HY = partial(scale, v0=-10, v1=50, p0=y1 - 6, p1=y0 + 6, clamp=True)
                     for idx, col in ((1, A["interactive"]), (2, A["serious"])):
                         pts = []
                         for tt, *vals in hist:
@@ -798,8 +948,8 @@ class ShowMonitor(tk.Toplevel):
             c.create_text(14, 14, anchor="nw", text="Waiting for the first cycle…",
                           fill=A["placeholder"], font=F["small"])
             return
-        cols = (14, 40, 160, 250, 380, 470)
-        heads = ("", "Channel", "MHz", "Now", "Clear for", "Worst")
+        cols = (14, 40, 160, 250, 380, 470, 530)
+        heads = ("", "Channel", "MHz", "Now", "Clear for", "Worst", "Listen")
         for x, h in zip(cols, heads):
             c.create_text(x, 8, anchor="nw", text=h, fill=A["placeholder"], font=F["tiny"])
         y = 26
@@ -810,7 +960,8 @@ class ShowMonitor(tk.Toplevel):
             best = rank == 0 and s["clear_since"] is not None and not s["imd"]
             if best:
                 c.create_rectangle(4, y - 3, W - 4, y + 19, fill=A["selected"], outline="")
-            self.d.draw_status(c, cols[0] + 6, y + 8, s["status"], 12)
+            paused = self.paused(t)
+            self.d.draw_status(c, cols[0] + 6, y + 8, "off" if paused else s["status"], 12)
             name = t.gc or (t.name if t.kind == "backup" else f"{t.name} (spare)")
             if t.kind == "iem":
                 name += " (spare)"
@@ -819,7 +970,8 @@ class ShowMonitor(tk.Toplevel):
             c.create_text(cols[2], y + 8, anchor="w", text=f"{t.mhz:.3f}",
                           fill=A["text2"], font=F["mono"])
             c.create_text(cols[3], y + 8, anchor="w",
-                          text="BEST BACKUP" if best else s["text"],
+                          text="paused" if paused else "BEST BACKUP" if best
+                          else s["text"],
                           fill=A["normal"] if best else A[s["status"]]
                           if s["status"] in ("caution", "serious") else A["text2"],
                           font=F["small_b"] if best else F["small"])
@@ -829,4 +981,12 @@ class ShowMonitor(tk.Toplevel):
             c.create_text(cols[5], y + 8, anchor="w",
                           text=f"{s['worst']:+.0f} dB" if s["worst"] is not None else "",
                           fill=A["text2"], font=F["mono"])
+            ltag = f"bl{rank}"
+            on = self.listen_t is t
+            c.create_text(cols[6], y + 8, anchor="w", tags=ltag,
+                          text="Stop" if on else "Listen",
+                          fill=A["normal"] if on else A["interactive"], font=F["small"])
+            c.tag_bind(ltag, "<Button-1>", partial(self.listen, t))
+            c.tag_bind(ltag, "<Enter>", lambda e: c.config(cursor="hand2"))
+            c.tag_bind(ltag, "<Leave>", lambda e: c.config(cursor=""))
             y += 24

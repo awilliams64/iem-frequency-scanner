@@ -1,3 +1,6 @@
 # Required only for Live View, Real-time Zoom, Verify Engine and tuner-cursor scans.
 # The app offers to install it on first use.
 numpy
+# Sound output when listening to a channel (FM demodulation). Optional:
+# without it, listening shows the meters only. The app offers to install it.
+sounddevice
