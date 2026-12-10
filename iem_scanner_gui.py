@@ -4160,6 +4160,8 @@ class App(tk.Tk):
         rt["peak"] = None
         rt["avg_lin"] = None
         rt["avg"] = None
+        rt.pop("db", None)        # old centre's levels - the next frame refills these
+        rt.pop("f", None)
         sw = rt.get("sw")
         if sw and sw.sock:
             try:
@@ -4442,9 +4444,16 @@ class App(tk.Tk):
             self._hide_hover()
             return
         mhz = lo + (e.x - L) / (R - L) * (hi - lo)
-        i = int(self.np.argmin(self.np.abs(rt["f"] - mhz)))
-        txt = (f"{mhz:.4f} MHz\nNow {rt['db'][i]:.1f} · Peak {rt['peak'][i]:.1f} dBFS\n"
-               "Click to retune here")
+        # one snapshot of the arrays: the frame loop replaces them (and a retune
+        # clears peak/average) between our reads
+        f, db, peak = rt.get("f"), rt.get("db"), rt.get("peak")
+        if f is None or db is None or len(f) != len(db):
+            return
+        i = int(self.np.argmin(self.np.abs(f - mhz)))
+        lvl = f"Now {db[i]:.1f}"
+        if peak is not None and len(peak) == len(db):
+            lvl += f" · Peak {peak[i]:.1f}"
+        txt = f"{mhz:.4f} MHz\n{lvl} dBFS\nClick to retune here"
         gc = gc_labels(round(mhz / 0.025) * 0.025, self.groups) if self.groups else ""
         if gc:
             txt += f"\n{gc}"
