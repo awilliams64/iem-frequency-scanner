@@ -13,7 +13,8 @@ Signal chain (all numpy, per ~55 ms USB buffer):
     48 kHz -> de-emphasis -> squelch -> volume -> sound card
 
 The Galaxy AS-1200 is specified at +/-15 kHz maximum deviation, stereo or
-mono, 40 dB separation; those numbers set the meter scales. Like most analog
+mono, 40 dB separation; the Shure PSM200 is mono at +/-35 kHz. The owner
+passes the system's deviation (max_dev_khz) so the meters read against it. Like most analog
 wireless, it almost certainly runs a compander, so what you hear here (no
 expander) sounds compressed and slightly hissy compared with the bodypack -
 fine for "is this my mix, is it clean, is it distorting", not for mixing.
@@ -33,7 +34,7 @@ DEC1 = 10
 FS_IF = FS_IN // DEC1          # 240 kHz composite
 DEC2 = 5
 FS_AUDIO = FS_IF // DEC2       # 48 kHz
-MAX_DEV_HZ = 15_000.0          # AS-1200 spec: +/-15 kHz
+MAX_DEV_HZ = 15_000.0          # default scale: AS-1200 spec +/-15 kHz (PSM200: 35 kHz)
 CHAN_HALF_HZ = 80_000          # channel filter half-width (Carson: 15k dev + 53k MPX)
 MPX_GAIN = 0.45                # standard stereo MPX: 45 % (L+R), 45 % (L-R), ~10 % pilot
 READ_BYTES = 262144            # one rtl_tcp USB buffer, ~55 ms
@@ -161,8 +162,10 @@ class FMDemod:
     SQ_OPEN_HZ = 4700.0         # HF noise (60-100 kHz of the composite), rms Hz:
     SQ_CLOSE_HZ = 7500.0        # quality 10 dB opens, below 6 dB closes
 
-    def __init__(self, np, offset_hz, deemph_s=50e-6, force_mono=False):
+    def __init__(self, np, offset_hz, deemph_s=50e-6, force_mono=False,
+                 max_dev_hz=MAX_DEV_HZ):
         self.np = np
+        self.max_dev = float(max_dev_hz)  # the system's rated peak deviation
         self.dec1 = Decimator(np, lowpass_taps(np, 97, CHAN_HALF_HZ, FS_IN), DEC1,
                               np.complex64)
         t = 191
@@ -247,26 +250,27 @@ class FMDemod:
             sub = -(p2.imag / np.maximum(np.abs(p2), np.float32(1e-3)))
             s = self.dec_s(d * sub.astype(np.float32) * 2)
             k = min(len(m), len(s))
-            scale = 1 / (2 * MPX_GAIN * MAX_DEV_HZ)
+            scale = 1 / (2 * MPX_GAIN * self.max_dev)
             left = (m[:k] + s[:k]) * scale
             right = (m[:k] - s[:k]) * scale
         else:
             self.dec_s(d)                       # keep its history in step
             if self.stereo:                     # stereo signal, listened in mono
-                left = right = m * (1 / (2 * MPX_GAIN * MAX_DEV_HZ)) * 2
+                left = right = m * (1 / (2 * MPX_GAIN * self.max_dev)) * 2
             else:
-                left = right = m * (1 / MAX_DEV_HZ)
+                left = right = m * (1 / self.max_dev)
         audio = self.deemph(np.stack([left, right], axis=1).astype(np.float32))
 
         dev = float(np.percentile(np.abs(mpx), 99.5))
         meters = {
             "rssi_db": rssi,
             "dev_khz": dev / 1000,
-            "dev_pct": 100 * dev / MAX_DEV_HZ,
+            "dev_pct": 100 * dev / self.max_dev,
+            "max_dev_khz": self.max_dev / 1000,
             "offset_khz": self.dc / 1000,
             "pilot_khz": self.pamp / 1000,
             "stereo": self.stereo,
-            "quality_db": 20 * math.log10(MAX_DEV_HZ / max(self.hf, 1.0)),
+            "quality_db": 20 * math.log10(self.max_dev / max(self.hf, 1.0)),
             "squelch_open": self.sq_open,
             "l_db": 20 * math.log10(float(np.abs(audio[:, 0]).max()) + 1e-6)
             if len(audio) else -120.0,
@@ -405,7 +409,8 @@ class Listener:
     def __init__(self, np, sweeper, lo_hz, chan_hz, valid_from, audio, opts):
         self.np, self.sw, self.audio = np, sweeper, audio
         self.demod = FMDemod(np, chan_hz - lo_hz, DEEMPH.get(opts.get("deemph"), 50e-6),
-                             opts.get("mono", False))
+                             opts.get("mono", False),
+                             float(opts.get("max_dev_khz", MAX_DEV_HZ / 1000)) * 1000)
         self.chan_hz = chan_hz
         self.volume = float(opts.get("volume", 1.0))
         self.squelch = bool(opts.get("squelch", True))
@@ -480,7 +485,8 @@ class Listener:
 # ---------------------------------------------------------------------------
 class ListenPanel(tk.Frame):
     """[Listen] button, what's playing, volume / de-emphasis / mono / squelch,
-    and meters: L/R audio, deviation against the +/-15 kHz limit, stereo pilot,
+    and meters: L/R audio, deviation against the system's limit (AS-1200
+    +/-15 kHz, PSM200 +/-35 kHz), stereo pilot,
     carrier quality, tuning offset."""
 
     def __init__(self, parent, A, F, on_toggle, on_options, hint="", stacked=False):
@@ -523,11 +529,22 @@ class ListenPanel(tk.Frame):
             self.cv.pack(side="left", fill="x", expand=True, padx=(10, 12), pady=4)
         self.cv.bind("<Configure>", lambda e: self.show(None))
         self._last: dict[str, Any] | None = None
+        self.max_dev_khz = MAX_DEV_HZ / 1000       # shown before the first reading
+        self.dev_rated = True    # False: maker publishes no limit, scale is a typical one
         self._peaks = [-60.0, -60.0, 0.0]
 
     def options(self):
         return {"volume": self.vol.get() / 100, "deemph": self.de.get(),
-                "mono": self.mono.get(), "squelch": self.sq.get()}
+                "mono": self.mono.get(), "squelch": self.sq.get(),
+                "max_dev_khz": self.max_dev_khz}
+
+    def set_system(self, max_dev_khz, rated=True):
+        """Peak deviation of the system being listened to (meter scale).
+        rated=False: no published limit - the meter shows kHz against a typical
+        scale without the green/yellow/red judgement."""
+        self.max_dev_khz = float(max_dev_khz)
+        self.dev_rated = bool(rated)
+        self.show(None)
 
     def _changed(self):
         self.on_options(self.options())
@@ -564,7 +581,7 @@ class ListenPanel(tk.Frame):
                 c.create_rectangle(bx0, y, x, y + 8, fill=col, outline="")
                 xp = bx0 + (bx1 - bx0) * (self._peaks[i] + 40) / 40
                 c.create_line(xp, y, xp, y + 8, fill=A["text"])
-        # deviation bar, 0..150 % of +/-15 kHz
+        # deviation bar, 0..150 % of the system's rated deviation
         y = 32
         c.create_text(bx0 - 8, y + 4, text="Dev", fill=A["placeholder"], font=F["tiny"],
                       anchor="e")
@@ -573,13 +590,17 @@ class ListenPanel(tk.Frame):
         if m:
             pct = max(0.0, min(150.0, m["dev_pct"]))
             self._peaks[2] = max(pct, self._peaks[2] - 1.0)
-            col = A["normal"] if pct < 90 else (A["caution"] if pct <= 105 else A["critical"])
+            col = (A["normal"] if pct < 90 or not self.dev_rated
+                   else A["caution"] if pct <= 105 else A["critical"])
             c.create_rectangle(bx0, y, bx0 + (bx1 - bx0) * pct / 150, y + 8, fill=col,
                                outline="")
             xp = bx0 + (bx1 - bx0) * self._peaks[2] / 150
             c.create_line(xp, y, xp, y + 8, fill=A["text"])
         c.create_line(x100, y - 2, x100, y + 10, fill=A["text2"])
-        c.create_text(x100 + 3, y - 1, text="±15k", anchor="sw", fill=A["placeholder"],
+        lim = (m or {}).get("max_dev_khz", self.max_dev_khz)
+        c.create_text(x100 + 3, y - 1, anchor="sw",
+                      text=f"±{lim:.0f}k" if self.dev_rated else f"~±{lim:.0f}k (not rated)",
+                      fill=A["placeholder"],
                       font=F["tiny"])
         # text readouts
         tx = bx1 + 16
@@ -594,9 +615,9 @@ class ListenPanel(tk.Frame):
         if m.get("muted"):
             l1, col1 = "NO CARRIER (squelched)", A["caution"]
         else:
-            l1 = ("STEREO" if m["stereo"] else "MONO") + \
-                 f"   dev {m['dev_khz']:.1f} kHz ({m['dev_pct']:.0f} %)"
-            col1 = A["critical"] if m["dev_pct"] > 105 else A["text"]
+            l1 = ("STEREO" if m["stereo"] else "MONO") + f"   dev {m['dev_khz']:.1f} kHz" + \
+                 (f" ({m['dev_pct']:.0f} %)" if self.dev_rated else "")
+            col1 = A["critical"] if self.dev_rated and m["dev_pct"] > 105 else A["text"]
         c.create_text(tx, 9, anchor="w", fill=col1, font=F["bold"], text=l1)
         l2 = (f"quality {m['quality_db']:.0f} dB   offset {m['offset_khz']:+.1f} kHz   "
               f"pilot {m['pilot_khz']:.1f} kHz")

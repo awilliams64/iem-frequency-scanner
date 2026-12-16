@@ -1,18 +1,21 @@
 # IEM Frequency Scanner
 
-A desktop app for finding clean in-ear-monitor frequencies with an RTL-SDR dongle, built around the **Galaxy Audio AS-1200** IEM system. It scans the band, shows the spectrum and a waterfall, and recommends a Group and Channel for each IEM, with the transmitters' intermodulation products kept off busy spectrum.
+A desktop app for finding clean in-ear-monitor frequencies with an RTL-SDR dongle, built around the **Galaxy Audio AS-1200** IEM system, with charts for the **Shure PSM300** and **PSM200** too. It scans the band, shows the spectrum and a waterfall, and recommends a Group and Channel for each IEM, with the transmitters' intermodulation products kept off busy spectrum.
 
 The interface follows the [Astro UX Design System](https://www.astrouxds.com/) dark theme.
 
 ## Features
 
 - **Scans** with `rtl_power`, or with a built-in hop engine over `rtl_tcp` that shows the tuner's real position as a sweep cursor
-- **Frequency plan** for 1-14 IEMs: one Galaxy group with a channel per IEM, checked for intermodulation against what the scan found
-- **AS-1200 D, N and P4 band charts** built in (15 groups x 14 channels each), plus any-frequency and custom preset lists
+- **Frequency plan** for 1-15 IEMs: one group with a channel per IEM, checked for intermodulation against what the scan found
+- **AS-1200 D, N and P4 band charts** built in (15 groups x 14 channels each)
+- **Shure PSM300 G20 (488-512) and J13 (566-590)** charts (9 groups x 15 channels, channels 1-9 and A-F as the unit shows them, with each group's TV-channel span), and **Shure PSM200 H2 (518-554)** (8 fixed channels, up to four systems at once)
+- **Band-only options** for other tunable IEMs, by US band: Shure PSM300 H20, PSM900 G6/G7, PSM1000 G10/J8A, Sennheiser ew IEM G4 A1/A/G and XSW IEM A/B, Audio-Technica 3000 IEM DF2, Phenyx Pro PTM-33, Galaxy AS-1400 M (516-558). The app plans any clean frequencies in the band (enter them by hand); factory group charts get added as they're verified
+- Any-frequency and custom preset lists for everything else
 - **Live View** (full band, about one sweep every 2 s) and **Real-time Zoom** (1.7 MHz wide, about 16-20 updates per second) with IEM channel presets and keys 1-9
 - **Overload check** before each scan, with automatic gain reduction, to flag false signals made inside the dongle
 - **Show Monitor** for show day: watches just the planned IEM channels and their backups (about one cycle a second), alerts on a lost or weak carrier or new signals beside an IEM, ranks the best backup channel right now, restarts the SDR stream on its own if it drops, and logs every alert to `monitor_*.csv`
-- **Listen** to any channel through the PC's sound output (FM stereo/mono demodulation) from Real-time Zoom or the Show Monitor, with L/R levels, a deviation meter against the AS-1200's ±15 kHz limit, stereo pilot, carrier quality, squelch and de-emphasis
+- **Listen** to any channel through the PC's sound output (FM stereo/mono demodulation) from Real-time Zoom or the Show Monitor, with L/R levels, a deviation meter against the system's rated deviation (AS-1200 ±15 kHz, PSM300 ±34 kHz, PSM200 ±35 kHz), stereo pilot, carrier quality, squelch and de-emphasis
 - **Keep or discard** each scan: after a scan or Live View the app asks whether to keep the recording
 - **Verify Engine**: compares the hop engine against `rtl_power` on your hardware
 - **Other wireless coordination**: keeps IEMs at least 400 kHz from listed mics and checks intermodulation against them
@@ -47,7 +50,7 @@ Keep `show_monitor.py` and `fm_listen.py` in the same folder.
 
 In **Real-time Zoom**, press **▶ Listen** to hear the channel at the centre of the view; click a carrier or press 1-9 to move to another. In the **Show Monitor**, click an IEM's spectrum (or **Listen** beside a backup). The tuner then stays on that channel, so channels more than 0.6 MHz away show *paused* until you press **■ Stop**.
 
-The meters show what a bodypack can't: the **Dev** bar is the transmitter's peak deviation against the AS-1200's ±15 kHz limit (red means its input is too hot), **STEREO** appears when the 19 kHz pilot is present, **quality** is how clean the FM is (above about 20 dB is solid), and **offset** is how far the carrier sits from the channel. The audio plays without the AS-1200's expander, so it sounds more compressed and hissier than the bodypack: use it to check a channel, not to judge the mix.
+The meters show what a bodypack can't: the **Dev** bar is the transmitter's peak deviation against the rated deviation for the band you picked (AS-1200 ±15 kHz, PSM300 ±34 kHz, PSM200 ±35 kHz) (red means its input is too hot), **STEREO** appears when the 19 kHz pilot is present, **quality** is how clean the FM is (above about 20 dB is solid), and **offset** is how far the carrier sits from the channel. The audio plays without the system's expander, so it sounds more compressed and hissier than the bodypack: use it to check a channel, not to judge the mix.
 
 ### Show day
 
@@ -71,6 +74,12 @@ The same definitions are in the app: the **Glossary** button, the **?** next to 
 - **Group and Channel**: The AS-1200 can only tune to preset frequencies, organized as 15 groups of 14 channels in each band (D, N, P4). Every channel in a group is chosen to be intermod-compatible with the others in that group.
 
   The app picks one group and a channel for each IEM - for example G5-C2 means Group 5, Channel 2. Set every transmitter to the same group, and each one to its own channel. The same frequency can appear in more than one group; the Group-Ch column lists every setting that reaches it.
+
+  The Shure PSM200 (H2 band, 518-554 MHz) has no groups: its P2T TransMixer offers 8 fixed channels, all compatible with each other, and Shure rates up to four systems at once. The app shows these as Ch 1 - Ch 8; set each P2T and its P2R receiver to the same channel.
+
+  The Shure PSM300 (G20 488-512, J13 566-590 MHz) has 9 groups of 15 channels, named 1-9 and A-F on the unit, so G3-CA means Group 3, Channel A. Groups 1-4 each stay inside one TV channel, 5-8 span two, and group 9 uses the whole band with wider spacing (Shure calls it robust); the plan shows which.
+
+  Other tunable systems (Shure PSM300 H20, PSM900, PSM1000, Sennheiser ew IEM G4 and XSW IEM, Audio-Technica 3000 IEM, Phenyx Pro PTM-33, Galaxy AS-1400 M) are listed by their US band. Their factory group charts aren't built in yet, so the app picks any clean frequencies in the band and you enter them by hand on each transmitter (they all tune in 25 kHz steps). For most of those the listen meter shows deviation in kHz without a pass/fail colour, because the maker publishes no maximum; rated peaks are used where published: AS-1400 ±68 kHz, ew IEM G4 ±48 kHz, XSW IEM ±24 kHz.
 - **Noise floor**: The background level of the receiver and the room when nothing is transmitting. The app takes it as the 10th percentile of the average levels in your band, and draws it as the dashed grey line.
 
   Most numbers in the app are relative to it: '+Flr' is how far a channel's peak rose above the floor during the scan.
@@ -86,7 +95,7 @@ The same definitions are in the app: the **Glossary** button, the **?** next to 
 
   Use the preset buttons or keys 1-9 to jump between IEMs, click the chart to retune, or use the arrow keys to step 100 kHz.
 - **Slot width**: The width of spectrum the app checks around each candidate channel. An AS-1200 transmitter occupies roughly 150-200 kHz in stereo and 60-80 kHz in mono, so 200 kHz (stereo) or 100 kHz (mono) is right.
-- **Min spacing**: The minimum distance between any two of your IEM frequencies. 1.0 MHz is a safe default. With many IEMs the app may relax this to Galaxy's own chart spacing and says so in the plan.
+- **Min spacing**: The minimum distance between any two of your IEM frequencies. 1.0 MHz is a safe default. With many IEMs the app may relax this to the maker's own chart spacing and says so in the plan.
 - **Gain**: How much the dongle amplifies the antenna signal, in dB. Higher gain shows weaker signals, but if strong signals are nearby the dongle overloads and creates false signals of its own. 30 dB is a good start; the overload check can lower it for you.
 - **Overload (false signals)**: When the dongle receives very strong signals at high gain, its own circuits create extra signals that do not exist in the air. They look real on the chart. A tell-tale sign: they shrink much faster than real signals when you lower the gain. False signals found by the overload check are marked with a red triangle.
 - **Overload Check**: Runs one sweep at your gain and one 15 dB lower. Real signals keep roughly the same height above the noise floor; a signal whose height drops by 10 dB or more is flagged as an overload product. With 'Auto-lower gain' on, the app lowers the gain 5 dB at a time (up to 4 tries) until the check is clean, then scans at that gain.
@@ -104,7 +113,7 @@ The same definitions are in the app: the **Glossary** button, the **?** next to 
   In Real-time Zoom it plays the channel at the centre of the view - click a carrier or press 1-9 to move. In the Show Monitor, click an IEM's spectrum or Listen beside a backup; the tuner then stays on that channel, so channels outside its window pause until you stop.
 
   It uses the dongle's existing stream, needs the sounddevice package (the app offers to install it), and plays without the AS-1200's expander, so it sounds more compressed and hissier than the bodypack. Use it to check, not to mix.
-- **Deviation**: FM sends audio by swinging the carrier frequency; louder audio swings it further. The Galaxy AS-1200 is specified for ±15 kHz maximum deviation. The Dev meter shows the peak swing against that limit: up to about 90 % (green) is healthy, near 100 % (yellow) is the top of the range, and over 105 % (red) means the transmitter's input is too hot - it will distort or spill into neighbouring channels. Turn the input down at the transmitter or mixer.
+- **Deviation**: FM sends audio by swinging the carrier frequency; louder audio swings it further. The Galaxy AS-1200 is specified for ±15 kHz maximum deviation; Shure rates the PSM200 at ±35 kHz and the PSM300 at ±34 kHz. The Dev meter shows the peak swing against the limit of the band you picked: up to about 90 % (green) is healthy, near 100 % (yellow) is the top of the range, and over 105 % (red) means the transmitter's input is too hot - it will distort or spill into neighbouring channels. Turn the input down at the transmitter or mixer.
 - **Stereo pilot**: Stereo FM carries left + right as normal audio and left - right on a 38 kHz sub-carrier, plus a quiet 19 kHz pilot tone that tells receivers it's stereo. When the pilot is there the meters say STEREO and L and R are separate; without it (transmitter set to mono) both ears get the same audio. The Mono box forces mono, which is quieter on a weak signal.
 - **De-emphasis**: FM transmitters boost treble before sending (pre-emphasis) and receivers cut it back (de-emphasis), which lowers hiss. Galaxy doesn't publish its time constant: if voices sound harsh and splashy, use 75 µs; if they sound dull, 50 µs or Off.
 - **Squelch and quality**: Without a carrier an FM demodulator outputs loud hiss. The app measures the noise above the audio band (60-100 kHz of the demodulated signal): with a solid carrier it's almost silent, without one it's huge. Quality is that noise against the ±15 kHz deviation, in dB - above about 20 dB is solid, 10-20 dB is usable but hissy, below 10 dB the squelch mutes. Offset is how far the carrier sits from the channel centre (a few kHz is normal for an RTL-SDR's clock).

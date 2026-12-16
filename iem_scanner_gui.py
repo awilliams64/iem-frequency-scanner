@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """
 IEM Frequency Scanner - find clean in-ear-monitor frequencies with an
-RTL-SDR (built on rtl_power), with Galaxy Audio AS-1200 group/channel
-planning.
+RTL-SDR (built on rtl_power), with Galaxy Audio AS-1200 group/channel and
+Shure PSM200 channel planning.
 
 Features
 - Runs rtl_power (or loads an existing rtl_power CSV); live spectrum
   (peak-hold + average) and a waterfall to spot intermittent signals
 - AS-1200 D / N / P4 band charts built in: recommends one group and a
-  channel for each IEM (1-14), or any-frequency / custom preset planning
+  channel for each IEM (1-14); Shure PSM200 H2 (8 fixed channels, up to
+  four systems); or any-frequency / custom preset planning
 - Other wireless coordination: keeps IEMs and intermod products off
   mics or other systems you list
 - Overload check: compares two gain settings to flag false signals the
@@ -46,7 +47,7 @@ from functools import partial
 from typing import Any, Callable
 from tkinter import filedialog, messagebox, ttk
 
-APP_VERSION = "4.0"   # 3.0 Astro UI · 3.1 auto overload · 3.2 live/zoom · 3.3 tuner cursor + TV · 3.4 scans use tuner cursor · 3.5 retune-safe capture + verify · 3.7 QC pass · 3.8 glossary + show monitor · 3.9 merge · 4.0 listen (FM demod) + keep/discard scans
+APP_VERSION = "4.1"   # 3.0 Astro UI · 3.1 auto overload · 3.2 live/zoom · 3.3 tuner cursor + TV · 3.4 scans use tuner cursor · 3.5 retune-safe capture + verify · 3.7 QC pass · 3.8 glossary + show monitor · 3.9 merge · 4.0 listen (FM demod) + keep/discard scans · 4.1 Shure PSM300 + PSM200
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 SETTINGS = os.path.join(APP_DIR, "iem_scanner_settings.json")
 
@@ -158,12 +159,177 @@ AS1200_P4 = {
          481.6, 483.25, 484.5, 485.225, 486.3, 487.775],
 }
 
-# mode name -> (low MHz, high MHz, group table)
-BANDS = {
+# ---------------------------------------------------------------------------
+# Shure PSM200 (P2T TransMixer / P2R), H2 band 518-554 MHz, the band sold for
+# North America. Eight fixed channels and no groups; Shure says up to four
+# systems at once, each on its own channel. Source: PSM200 user guide,
+# "PSM200 Channel Frequencies" (27A15805, 2011; same in the 2002 and 2008
+# editions). All eight are third-order-intermod-free with each other.
+# The other PSM200 bands (Q3 748-784, R8 800-814, S5 842-865) are Europe /
+# Australia only and not legal in the US, so they're left out.
+# ---------------------------------------------------------------------------
+PSM200_H2 = {
+    1: [518.750, 524.875, 525.625, 534.375, 536.875, 538.500, 551.000, 553.250],
+}
+
+# ---------------------------------------------------------------------------
+# Shure PSM300 (P3T / P3TR transmitter, P3R / P3RA bodypack), stereo.
+# Source: Shure "PSM300 System Compatibility Guide" frequency supplement
+# (2014), bands G20 488-512 and J13 566-590 MHz. 9 groups x 15 channels;
+# the unit names channels 1-9, A-F. Groups 1-4 each stay inside one TV
+# channel, 5-8 span two, group 9 covers the whole band with wider ("robust")
+# spacing. The chart's K12 (614-638) is UK-only and not usable in the US.
+# H20 (518-542) isn't in this supplement, so it isn't built in yet.
+# ---------------------------------------------------------------------------
+PSM300_G20 = {
+    1: [488.150, 488.950, 489.450, 491.850, 492.275, 493.425, 493.800,
+         502.975, 504.275, 505.875, 506.500, 508.025, 508.425, 510.650,
+         511.350],
+    2: [494.125, 494.550, 495.675, 497.600, 498.225, 499.225, 499.850,
+         489.550, 490.325, 507.250, 507.725, 509.850, 511.050, 511.550,
+         506.500],
+    3: [500.200, 500.600, 501.625, 502.000, 504.275, 505.225, 505.850,
+         488.600, 489.225, 491.675, 492.775, 493.575, 509.225, 510.775,
+         490.875],
+    4: [506.150, 506.775, 507.775, 510.025, 510.425, 511.475, 511.850,
+         488.575, 489.175, 490.075, 492.600, 493.375, 497.050, 498.625,
+         499.125],
+    5: [488.475, 489.500, 490.150, 492.150, 492.550, 495.275, 497.050,
+         497.700, 499.200, 499.800, 506.600, 507.750, 510.400, 511.475,
+         511.850],
+    6: [494.775, 495.375, 497.075, 497.750, 499.700, 501.975, 502.975,
+         503.350, 505.400, 505.800, 489.075, 510.025, 490.075, 491.500,
+         511.625],
+    7: [500.125, 500.650, 501.475, 504.800, 506.975, 507.650, 508.625,
+         509.950, 510.975, 511.700, 488.250, 488.925, 489.950, 493.975,
+         490.625],
+    8: [488.200, 489.225, 491.675, 492.075, 493.300, 493.800, 506.200,
+         507.075, 507.625, 509.850, 510.275, 511.375, 511.775, 496.350,
+         496.875],
+    9: [488.900, 490.025, 491.975, 492.475, 494.575, 496.375, 497.625,
+         504.925, 505.650, 506.675, 507.300, 509.350, 509.975, 511.000,
+         511.725],
+}
+PSM300_J13 = {
+    1: [566.175, 567.050, 567.625, 569.875, 570.325, 571.425, 571.825,
+         581.000, 582.250, 582.700, 583.825, 587.275, 587.850, 588.725,
+         589.275],
+    2: [572.150, 572.550, 573.650, 574.100, 576.350, 576.900, 577.800,
+         566.925, 584.250, 584.975, 587.600, 588.050, 589.450, 589.825,
+         569.125],
+    3: [578.225, 578.625, 579.625, 581.825, 582.200, 583.325, 583.725,
+         566.200, 567.700, 568.700, 570.075, 570.500, 571.750, 589.850,
+         576.500],
+    4: [584.375, 584.975, 585.875, 586.475, 588.275, 589.275, 589.675,
+         566.550, 567.300, 568.600, 569.150, 571.450, 572.175, 573.300,
+         574.825],
+    5: [566.475, 567.500, 568.150, 570.150, 570.550, 573.275, 575.050,
+         575.700, 577.200, 577.800, 584.600, 585.750, 588.400, 589.475,
+         589.850],
+    6: [572.350, 573.375, 574.000, 576.950, 577.550, 578.550, 578.950,
+         582.075, 582.450, 583.400, 566.475, 566.850, 568.675, 588.925,
+         589.550],
+    7: [576.125, 578.950, 579.475, 580.300, 582.800, 583.275, 584.925,
+         588.025, 588.750, 589.850, 566.825, 567.200, 568.725, 572.150,
+         574.325],
+    8: [566.200, 567.225, 569.675, 570.075, 571.300, 571.800, 584.200,
+         585.075, 585.625, 587.850, 588.275, 589.375, 589.775, 574.350,
+         574.875],
+    9: [566.900, 568.025, 569.975, 570.475, 572.575, 574.375, 575.625,
+         582.925, 583.650, 584.675, 585.300, 587.350, 587.975, 589.000,
+         589.725],
+}
+
+# mode name -> (low MHz, high MHz, group table or None). None = a tunable
+# system whose factory chart isn't built in: the app plans any frequency in
+# the band (the units tune in 25 kHz steps), like "Any frequency".
+BANDS: dict[str, tuple[float, float, dict[int, list[float]] | None]] = {
     "AS-1200 D band (584-607)": (584.0, 607.0, AS1200_D),
     "AS-1200 N band (518-542)": (518.0, 542.0, AS1200_N),
     "AS-1200 P4 band (470-494)": (470.0, 494.0, AS1200_P4),
+    "Shure PSM200 H2 (518-554)": (518.0, 554.0, PSM200_H2),
+    "Shure PSM300 G20 (488-512)": (488.0, 512.0, PSM300_G20),
+    "Shure PSM300 J13 (566-590)": (566.0, 590.0, PSM300_J13),
+    # tunable systems, band only until their factory charts are verified
+    "Shure PSM300 H20 (518-542)": (518.0, 542.0, None),
+    "Shure PSM900 G6 (470-506)": (470.0, 506.0, None),
+    "Shure PSM900 G7 (506-542)": (506.0, 542.0, None),
+    "Shure PSM1000 G10 (470-542)": (470.0, 542.0, None),
+    "Shure PSM1000 J8A (554-608)": (554.0, 608.0, None),
+    "Sennheiser ew IEM G4 A1 (470-516)": (470.0, 516.0, None),
+    "Sennheiser ew IEM G4 A (516-558)": (516.0, 558.0, None),
+    "Sennheiser ew IEM G4 G (566-608)": (566.0, 608.0, None),
+    "Sennheiser XSW IEM A (476-500)": (476.0, 500.0, None),
+    "Sennheiser XSW IEM B (572-596)": (572.0, 596.0, None),
+    "Audio-Technica 3000 IEM DF2 (470-608)": (470.125, 607.875, None),
+    "Phenyx Pro PTM-33 UHF (542-580)": (542.55, 579.8, None),
+    "Galaxy AS-1400 M (516-558)": (516.0, 558.0, None),
 }
+
+# what each system's band implies beyond its chart
+SYSTEM = {   # mode name -> system facts
+    "Shure PSM200 H2 (518-554)": {"name": "Shure PSM200", "unit": "P2T",
+                                  "max_tx": 4, "max_dev_khz": 35.0, "stereo": False},
+    "Shure PSM300 G20 (488-512)": {"name": "Shure PSM300", "unit": "P3T",
+                                   "max_tx": None, "max_dev_khz": 34.0, "stereo": True,
+                                   "group_notes": {1: 'TV 17', 2: 'TV 18', 3: 'TV 19', 4: 'TV 20', 5: 'TV 17-18', 6: 'TV 18-19', 7: 'TV 19-20', 8: 'TV 17 + 20', 9: 'full band, robust'}},
+    "Shure PSM300 J13 (566-590)": {"name": "Shure PSM300", "unit": "P3T",
+                                   "max_tx": None, "max_dev_khz": 34.0, "stereo": True,
+                                   "group_notes": {1: 'TV 30', 2: 'TV 31', 3: 'TV 32', 4: 'TV 33', 5: 'TV 30-31', 6: 'TV 31-32', 7: 'TV 32-33', 8: 'TV 30 + 33', 9: 'full band, robust'}},
+}
+_SH300 = {"name": "Shure PSM300", "unit": "P3T", "max_tx": None, "max_dev_khz": 34.0,
+          "stereo": True}
+_SH900 = {"name": "Shure PSM900", "unit": "P9T", "max_tx": None, "max_dev_khz": 34.0,
+          "stereo": True, "dev_rated": False}
+_SH1000 = {"name": "Shure PSM1000", "unit": "P10T", "max_tx": None, "max_dev_khz": 34.0,
+           "stereo": True, "dev_rated": False}
+_G4 = {"name": "Sennheiser ew IEM G4", "unit": "SR IEM G4", "max_tx": None,
+       "max_dev_khz": 48.0, "stereo": True}   # spec SP_1158: +/-48 kHz peak
+_XSW = {"name": "Sennheiser XSW IEM", "unit": "XSW IEM SR", "max_tx": 12,
+        "max_dev_khz": 24.0, "stereo": True}   # manual: +/-24 kHz peak, 12 per range
+_AT3 = {"name": "Audio-Technica 3000 IEM", "unit": "ATW-T3205", "max_tx": None,
+        "max_dev_khz": 45.0, "stereo": True, "dev_rated": False}
+_PHX = {"name": "Phenyx Pro PTM-33", "unit": "transmitter", "max_tx": None,
+        "max_dev_khz": 40.0, "stereo": False, "dev_rated": False}
+SYSTEM.update({
+    "Shure PSM300 H20 (518-542)": _SH300,
+    "Shure PSM900 G6 (470-506)": _SH900, "Shure PSM900 G7 (506-542)": _SH900,
+    "Shure PSM1000 G10 (470-542)": _SH1000, "Shure PSM1000 J8A (554-608)": _SH1000,
+    "Sennheiser ew IEM G4 A1 (470-516)": _G4, "Sennheiser ew IEM G4 A (516-558)": _G4,
+    "Sennheiser ew IEM G4 G (566-608)": _G4,
+    "Sennheiser XSW IEM A (476-500)": _XSW, "Sennheiser XSW IEM B (572-596)": _XSW,
+    "Audio-Technica 3000 IEM DF2 (470-608)": _AT3,
+    "Phenyx Pro PTM-33 UHF (542-580)": _PHX,
+    # AS-1400 manual / datasheet: code M 516-558 MHz, peak deviation +/-68 kHz
+    "Galaxy AS-1400 M (516-558)": {"name": "Galaxy AS-1400", "unit": "AS-1400T",
+                                   "max_tx": None, "max_dev_khz": 68.0, "stereo": True},
+})
+# how each chart's unit names its channels (default 1, 2, 3 ...)
+CHAN_NAMES = {id(PSM300_G20): "123456789ABCDEF", id(PSM300_J13): "123456789ABCDEF"}
+GALAXY = {"name": "Galaxy AS-1200", "unit": "transmitter", "max_tx": None,
+          "max_dev_khz": 15.0, "stereo": True}
+
+
+def system_for(mode):
+    """System facts for a tuning-band choice (Galaxy for its bands and the
+    generic modes)."""
+    return SYSTEM.get(mode, GALAXY)
+
+
+def dev_scale(sysi):
+    """(meter scale kHz, rated?) for a system's listen meter."""
+    return sysi["max_dev_khz"], sysi.get("dev_rated", True)
+
+
+def gc_fmt(groups, g, c):
+    """How the unit shows a channel: 'G5-C2' with groups, 'Ch 3' without
+    (a chart with a single group, like the PSM200's); the PSM300 names its
+    channels 1-9, A-F, so G3-CA."""
+    names = CHAN_NAMES.get(id(groups)) if groups else None
+    cn = names[c - 1] if names and 0 < c <= len(names) else str(c)
+    if groups and len(groups) == 1:
+        return f"Ch {cn}"
+    return f"G{g}-C{cn}"
 MODE_ANY = "Any frequency (use Low/High)"
 MODE_CUSTOM = "Custom preset list"
 
@@ -175,7 +341,7 @@ def gc_labels(freq, groups):
     """All 'G#-C#' settings on the unit that tune to this frequency."""
     if not groups:
         return ""
-    return ", ".join(f"G{g}-C{c}" for g, chans in groups.items()
+    return ", ".join(gc_fmt(groups, g, c) for g, chans in groups.items()
                      for c, f in enumerate(chans, 1) if abs(f - freq) < 0.001)
 
 
@@ -1043,14 +1209,32 @@ GLOSSARY = [
      "On the chart: yellow dashed lines are your IMD products; orange ones land on "
      "busy spectrum. Keep other wireless off these lines."),
     ("group", "Group and Channel",
-     "Galaxy's preset sets: 15 groups x 14 channels. Use one group for all IEMs.",
+     "Preset channel sets: AS-1200 15x14, PSM300 9x15, PSM200 8 channels.",
      "The AS-1200 can only tune to preset frequencies, organized as 15 groups of 14 "
      "channels in each band (D, N, P4). Every channel in a group is chosen to be "
      "intermod-compatible with the others in that group.\n\n"
      "The app picks one group and a channel for each IEM - for example G5-C2 means "
      "Group 5, Channel 2. Set every transmitter to the same group, and each one to "
      "its own channel. The same frequency can appear in more than one group; the "
-     "Group-Ch column lists every setting that reaches it."),
+     "Group-Ch column lists every setting that reaches it.\n\n"
+     "The Shure PSM200 (H2 band, 518-554 MHz) has no groups: its P2T TransMixer "
+     "offers 8 fixed channels, all compatible with each other, and Shure rates up "
+     "to four systems at once. The app shows these as Ch 1 - Ch 8; set each P2T "
+     "and its P2R receiver to the same channel.\n\n"
+     "The Shure PSM300 (G20 488-512, J13 566-590 MHz) has 9 groups of 15 "
+     "channels, named 1-9 and A-F on the unit, so G3-CA means Group 3, Channel A. "
+     "Groups 1-4 each stay inside one TV channel, 5-8 span two, and group 9 uses "
+     "the whole band with wider spacing (Shure calls it robust); the plan shows "
+     "which.\n\n"
+     "Other tunable systems (Shure PSM300 H20, PSM900, PSM1000, Sennheiser ew IEM "
+     "G4 and XSW IEM, Audio-Technica 3000 IEM, Phenyx Pro PTM-33, Galaxy AS-1400 "
+     "M) are listed by "
+     "their US band. Their factory group charts aren't built in yet, so the app "
+     "picks any clean frequencies in the band and you enter them by hand on each "
+     "transmitter (they all tune in 25 kHz steps). For most of those the listen "
+     "meter shows deviation in kHz without a pass/fail colour, because the maker "
+     "publishes no maximum; rated peaks are used where published: AS-1400 "
+     "±68 kHz, ew IEM G4 ±48 kHz, XSW IEM ±24 kHz."),
     ("floor", "Noise floor",
      "The level of empty spectrum; the dashed grey line. Signals are measured above it.",
      "The background level of the receiver and the room when nothing is "
@@ -1109,7 +1293,7 @@ GLOSSARY = [
     ("spacing", "Min spacing",
      "The closest any two of your IEMs may be, in MHz.",
      "The minimum distance between any two of your IEM frequencies. 1.0 MHz is a "
-     "safe default. With many IEMs the app may relax this to Galaxy's own chart "
+     "safe default. With many IEMs the app may relax this to the maker's own chart "
      "spacing and says so in the plan."),
     ("gain", "Gain",
      "How much the dongle amplifies. Too high creates false signals (overload).",
@@ -1197,8 +1381,9 @@ GLOSSARY = [
     ("deviation", "Deviation",
      "How far FM swings the carrier; the AS-1200's limit is ±15 kHz. Over 100 % distorts.",
      "FM sends audio by swinging the carrier frequency; louder audio swings it "
-     "further. The Galaxy AS-1200 is specified for ±15 kHz maximum deviation. The "
-     "Dev meter shows the peak swing against that limit: up to about 90 % (green) "
+     "further. The Galaxy AS-1200 is specified for ±15 kHz maximum deviation; Shure "
+     "rates the PSM200 at ±35 kHz and the PSM300 at ±34 kHz. The "
+     "Dev meter shows the peak swing against the limit of the band you picked: up to about 90 % (green) "
      "is healthy, near 100 % (yellow) is the top of the range, and over 105 % "
      "(red) means the transmitter's input is too hot - it will distort or spill "
      "into neighbouring channels. Turn the input down at the transmitter or mixer."),
@@ -1620,7 +1805,7 @@ class App(tk.Tk):
                                        pady=(8, 2))
         row[0] += 1
         self.n_var = tk.StringVar(value="2")
-        spin = ttk.Spinbox(b, from_=1, to=14, width=6, textvariable=self.n_var,
+        spin = ttk.Spinbox(b, from_=1, to=15, width=6, textvariable=self.n_var,
                            command=self.reanalyze)
         spin.grid(row=row[0], column=0, sticky="we", padx=14)
         spin.bind("<Return>", lambda e: self.reanalyze())
@@ -1996,7 +2181,7 @@ class App(tk.Tk):
     # ---- params ---------------------------------------------------------
     def n_iem(self):
         try:
-            return max(1, min(14, int(self.n_var.get())))
+            return max(1, min(15, int(self.n_var.get())))
         except ValueError:
             return 2
 
@@ -2020,12 +2205,21 @@ class App(tk.Tk):
             self.low_var.set(f"{lo:g}")
             self.high_var.set(f"{hi:g}")
             self.groups = table
-            self.chan_label.config(text="15 groups × 14 channels")
+            sysi = system_for(mode)
+            if table:
+                ng, nc = len(table), max(len(c) for c in table.values())
+                txt = f"{ng} groups × {nc} channels" if ng > 1 else f"{nc} channels"
+            else:          # tunable system without a verified chart: any frequency in band
+                txt = f"Any frequency {lo:g}-{hi:g} MHz (25 kHz steps)"
+            self.chan_label.config(
+                text=txt + (f" · up to {sysi['max_tx']} at once" if sysi["max_tx"] else ""))
         else:
             self.groups = None
             self.chan_label.config(
                 text=f"{len(self.channels or [])} preset frequencies"
                 if mode == MODE_CUSTOM else "Any frequency within Low/High")
+        if self.listen_bar is not None:
+            self.listen_bar.set_system(*dev_scale(system_for(mode)))
         if not initial:
             self.status(f"Tuning set to {mode}", "standby")
             self.reanalyze()
@@ -3063,24 +3257,40 @@ class App(tk.Tk):
         n = self.n_iem()
         self._sym(o, st); o.insert("end", " ")
         o.insert("end", f"{sub}\n", st)
-        if plan and plan["group"]:
+        sysi = system_for(self.mode_var.get())
+        one_group = self.groups is not None and len(self.groups) == 1
+        if plan and plan["group"] and not one_group:
             o.insert("end", "GROUP ", "dim")
-            o.insert("end", f"{plan['group']}\n", "big")
+            o.insert("end", f"{plan['group']}", "big")
+            note = sysi.get("group_notes", {}).get(plan["group"])
+            o.insert("end", f"   {note}\n" if note else "\n", "dim")
             o.insert("end", "Set every transmitter to this group\n", "dim")
+        elif plan and plan["group"]:
+            o.insert("end", f"{sysi['name']}: set each {sysi['unit']} and its "
+                            "receiver to the channel below\n", "dim")
+        elif plan and self.mode_var.get() in BANDS and self.groups is None:
+            o.insert("end", f"{sysi['name']}: enter these frequencies by hand on each "
+                            f"{sysi['unit']} (25 kHz steps); its factory groups aren't "
+                            "built in yet\n", "dim")
+        if sysi["max_tx"] and n > sysi["max_tx"]:
+            self._sym(o, "caution")
+            o.insert("end", f" {sysi['name']}: Shure rates up to {sysi['max_tx']} "
+                            f"systems at once - {n} is more than that\n", "caution")
         self._heading(o, "Assignments", "group")
         if plan:
-            o.insert("end", f"   {'IEM':<4} {'Group-Ch':<9} {'MHz':>8}  {'Peak':>6}\n", "dim")
+            o.insert("end", f"   {'IEM':<4} {'Channel' if one_group else 'Group-Ch':<9} "
+                            f"{'MHz':>8}  {'Peak':>6}\n", "dim")
             for i, (f, ch) in enumerate(zip(plan["freqs"], plan["chans"]), 1):
                 pk = r["level"].get(f, (float("nan"),))[0]
                 lv = ("serious" if pk > r["floor"] + 10 else
                       "caution" if f in plan["other_hits"] or pk > r["floor"] + 6
                       else "normal")
                 self._sym(o, lv); o.insert("end", " ")
-                gc = f"G{plan['group']}-C{ch}" if plan["group"] else "-"
+                gc = gc_fmt(self.groups, plan["group"], ch) if plan["group"] else "-"
                 o.insert("end", f"{i:<4} {gc:<9} ", "val")
                 o.insert("end", f"{f:8.3f}  {pk:6.1f}\n")
             if plan["relaxed"]:
-                o.insert("end", "Spacing relaxed to Galaxy's chart\n", "dim")
+                o.insert("end", "Spacing relaxed to the maker's chart\n", "dim")
             if plan["short"]:
                 self._sym(o, "serious")
                 o.insert("end", f" Only {len(plan['freqs'])} of {n} fit - lower the "
@@ -3088,8 +3298,14 @@ class App(tk.Tk):
                          "serious")
         else:
             self._sym(o, "critical")
-            o.insert("end", f" No set of {n} channels fits - lower the spacing\n",
-                     "critical")
+            most = max((len(c) for c in self.groups.values()), default=0) \
+                if self.groups else 0
+            if most and n > most:
+                o.insert("end", f" This chart has {most} channels per group - "
+                                f"{n} IEMs won't fit in one group\n", "critical")
+            else:
+                o.insert("end", f" No set of {n} channels fits - lower the spacing\n",
+                         "critical")
 
         if plan and plan["imd"]:
             self._heading(o, "Intermodulation", "imd")
@@ -3141,7 +3357,8 @@ class App(tk.Tk):
 
         self._heading(o, "Quietest " + ("Channels" if self.groups else "Slots"), "quietest")
         o.insert("end", f"   {'MHz':>8} {'Peak':>6} {'+Flr':>5}  "
-                        f"{'Group-Ch' if self.groups else ''}\n", "dim")
+                        f"{('Channel' if len(self.groups) == 1 else 'Group-Ch') if self.groups else ''}\n",
+                 "dim")
         for _, c, pk, _av in r["slots"]:
             d = pk - r["floor"]
             lv = "normal" if d < 6 else "caution" if d < 10 else "serious"
@@ -3328,7 +3545,7 @@ class App(tk.Tk):
                     draw_status(c, X(f), T + 36, "serious", 12)
             for i, f in enumerate(plan["freqs"], 1):
                 c.create_line(X(f), T, X(f), B, fill=self.GOOD, width=2)
-                lab = f"{i}" + (f" · G{plan['group']}-C{plan['chans'][i-1]}"
+                lab = f"{i}" + (f" · {gc_fmt(self.groups, plan['group'], plan['chans'][i-1])}"
                                 if plan["group"] else "")
                 y = T + 4 + (i - 1) % 3 * 14
                 tid = c.create_text(X(f) + 4, y, text=lab, anchor="nw",
@@ -3808,8 +4025,9 @@ class App(tk.Tk):
         if self.zoom_on:
             self.stop_zoom(quiet=True)
         deps = type("Deps", (), dict(A=A, draw_status=draw_status, Card=Card,
-                                     HopSweeper=HopSweeper, APP_DIR=APP_DIR))
-        targets = show_monitor.build_targets(plan, self.groups, self.result)
+                                     HopSweeper=HopSweeper, APP_DIR=APP_DIR,
+                                     system_for=staticmethod(system_for)))
+        targets = show_monitor.build_targets(plan, self.groups, self.result, fmt=gc_fmt)
         self.monitor = show_monitor.ShowMonitor(self, targets, p["gain"], deps)
         self._refresh_buttons()
         self.update_monitors()
@@ -3843,6 +4061,7 @@ class App(tk.Tk):
                 hint="Hear the channel at the centre of the view\n"
                      "(click a carrier or press 1-9 to move)", stacked=True)
             self.attach_help(self.listen_bar)
+            self.listen_bar.set_system(*dev_scale(system_for(self.mode_var.get())))
         return self.listen_bar
 
     def toggle_zoom_listen(self):
@@ -3856,6 +4075,7 @@ class App(tk.Tk):
             self.status("Wait for the zoom view to connect, then press Listen", "caution")
             return
         import fm_listen
+        self.listen_bar.set_system(*dev_scale(system_for(self.mode_var.get())))
         if self.zaudio is None:
             self.zaudio = fm_listen.open_audio(self)
             if not self.zaudio.ok:
@@ -4060,8 +4280,8 @@ class App(tk.Tk):
         plan = self.result.get("plan") if self.result else None
         if plan:
             for i, f in enumerate(plan["freqs"], 1):
-                gc = (f"G{plan['group']}-C{plan['chans'][i - 1]}  " if plan["group"]
-                      else "")
+                gc = (gc_fmt(self.groups, plan["group"], plan["chans"][i - 1]) + "  "
+                      if plan["group"] else "")
                 out.append((f"IEM {i}  {gc}{f:.3f}", f, "iem"))
         for f, lab in self.others:
             out.append((f"{lab or 'Other'}  {f:.3f}", f, "other"))
@@ -4100,7 +4320,7 @@ class App(tk.Tk):
             if kind == "iem":
                 n_iem += 1
                 plan = self.result["plan"]
-                gc = (f"G{plan['group']}-C{plan['chans'][n_iem - 1]}  "
+                gc = (gc_fmt(self.groups, plan["group"], plan["chans"][n_iem - 1]) + "  "
                       if plan["group"] else "")
                 text = f"{n_iem} · {gc}{f:.3f}"
             else:
@@ -4111,11 +4331,12 @@ class App(tk.Tk):
             items.append(tk.Label(left, text="no IEM plan yet - run or load a scan",
                                   bg=A["surface"], fg=A["placeholder"], font=F["tiny"]))
         if self.groups:                         # any Group-Channel on the band
-            vals = [f"G{g}-C{c}  {f:.3f}" for g, chans in sorted(self.groups.items())
+            vals = [f"{gc_fmt(self.groups, g, c)}  {f:.3f}"
+                    for g, chans in sorted(self.groups.items())
                     for c, f in enumerate(chans, 1)]
             # show the channel we're tuned to (keep the user's own pick if it
             # matches; several Group-Ch entries can share one frequency)
-            cur = "Any Group-Ch…"
+            cur = "Any channel…" if len(self.groups) == 1 else "Any Group-Ch…"
             if cen is not None:
                 prev = getattr(self, "_gc_sel", None)
                 if prev and abs(float(prev.split()[-1]) - cen) < 0.0063:
@@ -4342,7 +4563,7 @@ class App(tk.Tk):
             for i, f in enumerate(plan["freqs"], 1):
                 if lo <= f <= hi:
                     c.create_line(X(f), T, X(f), B, fill=self.GOOD, width=1)
-                    lab = f"{i}" + (f" · G{plan['group']}-C{plan['chans'][i-1]}"
+                    lab = f"{i}" + (f" · {gc_fmt(self.groups, plan['group'], plan['chans'][i-1])}"
                                     if plan["group"] else "") + f"  {f:.3f}"
                     tid = c.create_text(X(f) + 4, T + 4, text=lab, anchor="nw",
                                         fill=A["inverse"], font=F["tiny"])

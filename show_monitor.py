@@ -369,18 +369,25 @@ class MonitorEngine:
         self.sw.close()
 
 
-def build_targets(plan, groups, result, n_backup=12):
+def gc_fmt(groups, g, c):
+    """'G5-C2' for a grouped chart (AS-1200), 'Ch 3' for a single-group one
+    (PSM200) - same rule as the main app."""
+    return f"Ch {c}" if groups and len(groups) == 1 else f"G{g}-C{c}"
+
+
+def build_targets(plan, groups, result, n_backup=12, fmt=None):
     """IEMs from the plan, then backups: the rest of the Galaxy group, or the
     best-scoring scan slots for any-frequency / custom plans."""
+    gc_fmt_ = fmt or gc_fmt            # the app passes its own (knows channel names)
     out = []
     for i, f in enumerate(plan["freqs"], 1):
-        gc = (f"G{plan['group']}-C{plan['chans'][i - 1]}" if plan.get("group")
+        gc = (gc_fmt_(groups, plan["group"], plan["chans"][i - 1]) if plan.get("group")
               else "")
         out.append(Target(f"IEM {i}", f, "iem", gc))
     used = {round(f, 4) for f in plan["freqs"]}
     cands = []
     if plan.get("group") and groups:
-        cands = [(f"G{plan['group']}-C{c}", f)
+        cands = [(gc_fmt_(groups, plan["group"], c), f)
                  for c, f in enumerate(groups[plan["group"]], 1)]
     elif result:
         cands = [("", s[1]) for s in result.get("slots", [])]
@@ -711,6 +718,10 @@ class ShowMonitor(tk.Toplevel):
             hint="Click an IEM's spectrum (or Listen beside a backup) to hear it")
         self.lpanel.pack(fill="x", padx=1, pady=1)
         self.app.attach_help(self.lpanel)
+        sysf = getattr(self.d, "system_for", None)   # deviation scale for the meters
+        if sysf:
+            sysi = sysf(self.app.mode_var.get())
+            self.lpanel.set_system(sysi["max_dev_khz"], sysi.get("dev_rated", True))
 
         main = tk.PanedWindow(self, orient="vertical", bg=A["base"], sashwidth=8, bd=0)
         main.pack(fill="both", expand=True, padx=8, pady=8)
