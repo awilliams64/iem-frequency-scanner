@@ -47,7 +47,7 @@ from functools import partial
 from typing import Any, Callable
 from tkinter import filedialog, messagebox, ttk
 
-APP_VERSION = "4.1"   # 3.0 Astro UI · 3.1 auto overload · 3.2 live/zoom · 3.3 tuner cursor + TV · 3.4 scans use tuner cursor · 3.5 retune-safe capture + verify · 3.7 QC pass · 3.8 glossary + show monitor · 3.9 merge · 4.0 listen (FM demod) + keep/discard scans · 4.1 Shure PSM300 + PSM200
+APP_VERSION = "4.2"   # 3.0 Astro UI · 3.1 auto overload · 3.2 live/zoom · 3.3 tuner cursor + TV · 3.4 scans use tuner cursor · 3.5 retune-safe capture + verify · 3.7 QC pass · 3.8 glossary + show monitor · 3.9 merge · 4.0 listen (FM demod) + keep/discard scans · 4.1 Shure PSM300 + PSM200 · 4.2 identify signals, in-use channels
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 SETTINGS = os.path.join(APP_DIR, "iem_scanner_settings.json")
 
@@ -176,9 +176,9 @@ PSM200_H2 = {
 # Shure PSM300 (P3T / P3TR transmitter, P3R / P3RA bodypack), stereo.
 # Source: Shure "PSM300 System Compatibility Guide" frequency supplement
 # (2014), bands G20 488-512 and J13 566-590 MHz. 9 groups x 15 channels;
-# the unit names channels 1-9, A-F. Groups 1-4 each stay inside one TV
-# channel, 5-8 span two, group 9 covers the whole band with wider ("robust")
-# spacing. The chart's K12 (614-638) is UK-only and not usable in the US.
+# the unit names channels 1-9, A-F. In groups 1-4 channels 1-7 sit inside
+# one TV channel (5-8: two); channels 8-F spread over the rest of the band.
+# Group 9 covers the whole band with wider ("robust") spacing. The chart's K12 (614-638) is UK-only and not usable in the US.
 # H20 (518-542) isn't in this supplement, so it isn't built in yet.
 # ---------------------------------------------------------------------------
 PSM300_G20 = {
@@ -272,10 +272,10 @@ SYSTEM = {   # mode name -> system facts
                                   "max_tx": 4, "max_dev_khz": 35.0, "stereo": False},
     "Shure PSM300 G20 (488-512)": {"name": "Shure PSM300", "unit": "P3T",
                                    "max_tx": None, "max_dev_khz": 34.0, "stereo": True,
-                                   "group_notes": {1: 'TV 17', 2: 'TV 18', 3: 'TV 19', 4: 'TV 20', 5: 'TV 17-18', 6: 'TV 18-19', 7: 'TV 19-20', 8: 'TV 17 + 20', 9: 'full band, robust'}},
+                                   "group_notes": {1: 'ch 1-7 in TV 17', 2: 'ch 1-7 in TV 18', 3: 'ch 1-7 in TV 19', 4: 'ch 1-7 in TV 20', 5: 'ch 1-7 in TV 17-18', 6: 'ch 1-7 in TV 18-19', 7: 'ch 1-7 in TV 19-20', 8: 'ch 1-7 in TV 17 + 20', 9: 'full band, robust'}},
     "Shure PSM300 J13 (566-590)": {"name": "Shure PSM300", "unit": "P3T",
                                    "max_tx": None, "max_dev_khz": 34.0, "stereo": True,
-                                   "group_notes": {1: 'TV 30', 2: 'TV 31', 3: 'TV 32', 4: 'TV 33', 5: 'TV 30-31', 6: 'TV 31-32', 7: 'TV 32-33', 8: 'TV 30 + 33', 9: 'full band, robust'}},
+                                   "group_notes": {1: 'ch 1-7 in TV 30', 2: 'ch 1-7 in TV 31', 3: 'ch 1-7 in TV 32', 4: 'ch 1-7 in TV 33', 5: 'ch 1-7 in TV 30-31', 6: 'ch 1-7 in TV 31-32', 7: 'ch 1-7 in TV 32-33', 8: 'ch 1-7 in TV 30 + 33', 9: 'full band, robust'}},
 }
 _SH300 = {"name": "Shure PSM300", "unit": "P3T", "max_tx": None, "max_dev_khz": 34.0,
           "stereo": True}
@@ -366,16 +366,23 @@ def load_rtl_power(path):
                 try:
                     lo = float(row[2])
                     step = float(row[4])
-                    levels = [float(x) for x in row[6:]
-                              if x.strip() not in ("", "nan", "-nan")]
                 except ValueError:
                     continue
+                levels = []              # keep each cell's position: a skipped
+                for x in row[6:]:        # nan must not shift later bins
+                    try:
+                        v = float(x)
+                    except ValueError:   # '', '-nan(ind)' (MSVC) ...
+                        v = math.nan
+                    levels.append(v)
                 # rtl_power hops upward each sweep; a lower start = new sweep
                 if last_lo is None or lo <= last_lo:
                     sweeps.append((row[1].strip(), {}))
                 last_lo = lo
                 cur = sweeps[-1][1]
                 for i, db in enumerate(levels):
+                    if not math.isfinite(db):
+                        continue
                     fr = round(lo + i * step)
                     bins[fr].append(db)
                     cur[fr] = db
@@ -392,6 +399,8 @@ class RunStats:
         self.mx, self.sm, self.n = -999.0, 0.0, 0
 
     def add(self, v):
+        if not math.isfinite(v):
+            return
         if v > self.mx:
             self.mx = v
         self.sm += v
@@ -403,7 +412,10 @@ def v_max(v):
 
 
 def v_avg(v):
-    return v.sm / v.n if isinstance(v, RunStats) else sum(v) / len(v)
+    n = v.n if isinstance(v, RunStats) else len(v)
+    if not n:
+        return -999.0
+    return v.sm / n if isinstance(v, RunStats) else sum(v) / n
 
 
 def v_n(v):
@@ -430,7 +442,9 @@ def imd_products(fs):
                     for c in fs:
                         if c != a and c != b:
                             out.add(round(a + b - c, 3))
-    return sorted(out - {round(f, 3) for f in fs})
+    # a product exactly on another carrier (equal spacing: 2b-a == c) is the
+    # worst case, so it stays in; none can equal a carrier that made it
+    return sorted(out)
 
 
 def imd_2tx(fs):
@@ -443,7 +457,7 @@ def near(x, sorted_list, tol):
 
 
 def analyze(bins, low, high, slot, step, spacing, channels=None, top=15,
-            groups=None, n_iem=2, others=()):
+            groups=None, n_iem=2, others=(), pinned=()):
     freqs = sorted(bins)
     if not freqs:
         return None
@@ -476,7 +490,7 @@ def analyze(bins, low, high, slot, step, spacing, channels=None, top=15,
     if groups:
         cands = sorted({f for chans in groups.values() for f in chans
                         if low <= f <= high})
-    elif channels:
+    elif channels is not None:          # custom list (empty = nothing to plan)
         cands = [c for c in channels if low <= c <= high]
     else:
         n = int(round((high - low) / step))
@@ -495,17 +509,38 @@ def analyze(bins, low, high, slot, step, spacing, channels=None, top=15,
     scored.sort()
     level = {c: (pk, av) for _, c, pk, av in scored}
 
-    plan = plan_channels(scored, level, busy, n_iem, spacing, groups, others)
+    pinned = [p for p in pinned if low <= p <= high]    # a label from another band
+    # a channel marked as my IEM in use isn't also "other wireless" to avoid
+    others = [o for o in others if all(abs(o - p) >= 0.05 for p in pinned)]
+    plan = plan_channels(scored, level, busy, n_iem, spacing, groups, others, pinned)
     return {"freqs": freqs, "peak": peak, "avg": avg, "floor": floor,
             "sweeps": sweeps, "slots": scored[:top], "level": level,
             "plan": plan}
 
 
-def plan_channels(scored, level, busy, n, spacing, groups=None, others=()):
-    """Pick n compatible IEM frequencies (see module doc)."""
+def plan_channels(scored, level, busy, n, spacing, groups=None, others=(), pinned=()):
+    """Pick n compatible IEM frequencies (see module doc).
+
+    pinned: frequencies of IEMs already in use (the user said so). They stay
+    in the plan and the rest are chosen around them; their own carriers don't
+    count as busy. With a chart, only groups holding every pinned frequency
+    qualify; if none does, they're treated as other wireless instead and the
+    result says so (pin_miss)."""
     if n < 1:
         return None
     others = sorted(others)
+    pinned = sorted({round(f, 4) for f in pinned})
+    pin_miss = False
+
+    def on_chart(f, chans):
+        return next((c for c, x in enumerate(chans, 1) if abs(x - f) < 0.002), None)
+
+    if groups and pinned and not any(all(on_chart(f, ch) for f in pinned)
+                                     for ch in groups.values()):
+        pin_miss = True                      # can't keep them in one group:
+        others = sorted(set(others) | set(pinned))   # avoid them instead
+        pinned = []
+    n = max(n, len(pinned))
 
     def other_hits(fs):
         """Intermod hits involving other wireless (2-tx, fast)."""
@@ -517,34 +552,43 @@ def plan_channels(scored, level, busy, n, spacing, groups=None, others=()):
         return hits
 
     if groups:
+        # One pass over every group. A clean channel beats spacing: a busy
+        # channel (signal >10 dB over the floor) costs far more than using the
+        # maker's own closer spacing, so two clean channels 0.75 MHz apart win
+        # over one clean + one on a TV station. Spacing tighter than the
+        # setting is still allowed only because every pair in a chart group is
+        # built to work together.
         best: tuple[Any, ...] | None = None
-        for relaxed in (False, True):
-            sp = 0 if relaxed else spacing
-            for g, chans in groups.items():
-                usable = sorted((level[f][0], c, f)
-                                for c, f in enumerate(chans, 1) if f in level)
-                if len(usable) < n:
-                    continue
-                pool = usable[:min(len(usable), n + 5)]
-                for combo in itertools.combinations(pool, n):
-                    fs = sorted(x[2] for x in combo)
-                    if any(b - a < sp for a, b in zip(fs, fs[1:])):
-                        continue
-                    score = sum(x[0] for x in combo)
-                    if n > 1:
-                        score += 20 * sum(1 for p in imd_2tx(fs) if busy(p))
-                    if others:
-                        score += 50 * other_hits(fs)
-                    if best is None or score < best[0]:
-                        chmap = {x[2]: x[1] for x in combo}
-                        best = (score, fs, [chmap[f] for f in fs], g, relaxed)
-            if best:
-                break
+        k = n - len(pinned)                  # channels still to choose
+        for g, chans in groups.items():
+            pin_ch = {f: on_chart(f, chans) for f in pinned}
+            if not all(pin_ch.values()):
+                continue
+            usable = sorted((level[f][0], c, f) for c, f in enumerate(chans, 1)
+                            if f in level and not any(abs(f - q) < 0.002 for q in pinned)
+                            and not (pin_miss and near(f, others, OTHER_GUARD - 1e-9)))
+            if len(usable) < k:
+                continue
+            pool = usable[:min(len(usable), k + 5)]
+            for combo in itertools.combinations(pool, k):
+                fs = sorted([x[2] for x in combo] + list(pinned))
+                tight = any(b - a < spacing for a, b in zip(fs, fs[1:]))
+                score = sum(x[0] for x in combo)
+                score += 1000 * sum(1 for x in combo if busy(x[2]))
+                score += 30 if tight else 0
+                if n > 1:
+                    score += 20 * sum(1 for p in imd_2tx(fs) if busy(p))
+                if others:
+                    score += 50 * other_hits(fs)
+                if best is None or score < best[0]:
+                    chmap = {x[2]: x[1] for x in combo}
+                    chmap.update(pin_ch)
+                    best = (score, fs, [chmap[f] for f in fs], g, tight)
         if not best:
             return None
         _, fs, chs, g, relaxed = best
     else:
-        fs = []
+        fs = list(pinned)
         for _, c, _, _ in scored:
             if len(fs) == n:
                 break
@@ -552,8 +596,12 @@ def plan_channels(scored, level, busy, n, spacing, groups=None, others=()):
                 continue
             trial = sorted(fs + [c])
             allf = sorted(trial + list(others))
-            prods = imd_products(allf) if len(allf) > 1 else []
-            if any(near(p, allf, IMD_GUARD) for p in prods):
+            base = sorted(fs + list(others))
+            hits = {p for p in (imd_products(allf) if len(allf) > 1 else [])
+                    if near(p, allf, IMD_GUARD)}
+            had = {p for p in (imd_products(base) if len(base) > 1 else [])
+                   if near(p, base, IMD_GUARD)}
+            if hits - had:               # only conflicts this candidate brings
                 continue
             fs = trial
         if not fs:
@@ -566,15 +614,25 @@ def plan_channels(scored, level, busy, n, spacing, groups=None, others=()):
     return {"freqs": fs, "chans": chs, "group": g, "relaxed": relaxed,
             "imd": prods, "imd_busy": [p for p in prods if busy(p)],
             "other_hits": sorted({p for p in all_prods if near(p, allf, IMD_GUARD)}),
+            "busy": [f for f in fs if busy(f) and f not in pinned],  # no clean choice left
+            "pinned": list(pinned), "pin_miss": pin_miss,
             "short": len(fs) < n}
 
 
-def overload_compare(hi_csv, lo_csv, low, high):
+def overload_compare(hi_csv, lo_csv, low, high, gain_drop=15.0):
     """Compare a scan at high gain with one at low gain.
 
-    Real signals keep roughly the same height above the noise floor when gain
-    drops; overload products (made inside the dongle) shrink much faster or
-    vanish. Returns (floor_hi, floor_lo, [(mhz, snr_hi, snr_lo, suspect)]).
+    A real signal's level drops by the gain change; an overload product (made
+    inside the dongle) drops about three times as fast, or vanishes. What a
+    real signal does to its height *above the floor* depends on the floor:
+    at high gain the floor is outside noise and drops with the gain, so the
+    height stays put; at low gain the floor is the dongle's own noise and
+    barely moves, so a real signal's height shrinks by up to the gain change.
+    So the expected low-gain height of a real signal is
+        snr_hi - gain_drop + (floor_hi - floor_lo)
+    and only a signal at least 10 dB below that is flagged. (Comparing heights
+    directly flagged real TV and IEM carriers at low gain settings.)
+    Returns (floor_hi, floor_lo, [(mhz, snr_hi, snr_lo, suspect)]).
     """
     bh, _ = load_rtl_power(hi_csv)
     bl, _ = load_rtl_power(lo_csv)
@@ -602,8 +660,89 @@ def overload_compare(hi_csv, lo_csv, low, high):
         i = bisect.bisect_left(lo_f, s[0] - 25e3)
         j = bisect.bisect_right(lo_f, s[-1] + 25e3)
         snr_lo = (max(lo[x] for x in lo_f[i:j]) - fl) if i < j else 0.0
-        out.append((pk_f / 1e6, snr_hi, snr_lo, snr_hi - snr_lo >= 10))
+        expect = snr_hi - gain_drop + min(gain_drop, max(0.0, fh - fl))
+        # a product falls ~2x gain_drop below a real signal; with a small
+        # drop (gain already low) a fixed 10 dB margin would miss it
+        out.append((pk_f / 1e6, snr_hi, snr_lo, snr_lo < expect - min(10.0, gain_drop)))
     return fh, fl, out
+
+
+def _atsc_pilot(mhz, tol=0.012):
+    """True if mhz is within tol of a US UHF TV pilot (channel edge + 309 kHz)."""
+    ch = round((mhz - 470.309) / 6) + 14
+    return 14 <= ch <= 36 and abs(mhz - (470.309 + 6 * (ch - 14))) <= tol
+
+
+def detect_carriers(r, low, high, min_db=15.0, burst_db=25.0, max_bw_khz=300.0):
+    """Obvious narrow carriers in a scan result - the kind an IEM or wireless
+    mic makes - that aren't part of a wideband signal such as a TV station
+    (its pilot is narrow too). 'steady': average >= min_db over the floor;
+    'intermittent': peak >= burst_db but a low average (on for part of the
+    scan). Evenly spaced runs of four or more are tagged 'comb' - usually a
+    switching power supply or LED driver, not a transmitter.
+
+    Height is measured against the *local* floor (median within 1.5 MHz,
+    leaving out the carrier itself), so a strong carrier sitting on a raised
+    patch - another wideband signal, the dongle's skirt - is still found if it
+    stands 25 dB clear of it, while a TV pilot (about 10-15 dB over its
+    station's pedestal, at channel edge + 309 kHz) is not.
+    Returns [(mhz, height_db, kind)]."""
+    f, avg, pk, fl = r["freqs"], r["avg"], r["peak"], r["floor"]
+    idx = [i for i, x in enumerate(f) if low * 1e6 <= x <= high * 1e6]
+    gaps = sorted(f[i + 1] - f[i] for i in range(len(f) - 1))
+    step = gaps[len(gaps) // 2] if gaps else 12.5e3    # typical bin width
+
+    def local(c):
+        lo_i = bisect.bisect_left(f, c - 1.5e6)
+        hi_i = bisect.bisect_right(f, c + 1.5e6)
+        around = sorted(avg[i] for i in range(lo_i, hi_i) if abs(f[i] - c) > 250e3)
+        return around[len(around) // 2] if around else fl
+
+    runs: list[list[int]] = []
+    for i in idx:
+        if avg[i] - fl >= min_db or pk[i] - fl >= burst_db:
+            if runs and f[i] - f[runs[-1][-1]] <= 25e3:
+                runs[-1].append(i)
+            else:
+                runs.append([i])
+    out = []
+    for run in runs:
+        wide = f[run[-1]] - f[run[0]] > max_bw_khz * 1e3
+        k = max(run, key=lambda i: (avg[i], pk[i]))
+        c = f[k]
+        base = local(c)
+        raised = base > fl + 6
+        if wide or raised:
+            # on (or part of) something wide: only a clear spike counts
+            if max(avg[k], pk[k]) - base < burst_db:
+                continue
+        if base > fl + 3 and _atsc_pilot(c / 1e6):
+            continue                          # TV pilot on a weak station
+        ref = base if raised else fl          # small wobble: global floor
+        steady = avg[k] - ref >= min_db
+        if not steady and pk[k] - ref < burst_db:
+            continue
+        out.append([c / 1e6, (avg[k] if steady else pk[k]) - ref,
+                    "steady" if steady else "intermittent"])
+    # 4+ on one evenly spaced grid, mostly consecutive -> comb
+    tol = max(0.005, 1.5 * step / 1e6)
+    fs = [o[0] for o in out]
+    for i in range(len(fs)):
+        for j in range(i + 1, len(fs)):
+            d = fs[j] - fs[i]
+            if not 0.1 <= d <= 2.0:
+                continue
+            pos = {}
+            for k2 in range(len(fs)):
+                m = round((fs[k2] - fs[i]) / d)
+                if 0 <= m <= 8 and abs((fs[k2] - fs[i]) - m * d) <= tol:
+                    pos[m] = k2
+            if len(pos) >= 4:
+                span = max(pos) - min(pos) + 1
+                if span - len(pos) <= len(pos) // 2:     # few gaps
+                    for c2 in pos.values():
+                        out[c2][2] = "comb"
+    return [tuple(o) for o in out]
 
 
 # ---------------------------------------------------------------------------
@@ -824,6 +963,7 @@ class HopSweeper:
             mark = self.total
         self.cmd(0x01, int(round(center_mhz * 1e6)))
         start = mark + self.SKIP
+        start += start % 2              # recv sizes can be odd: start on an I byte
         end = start + self.cap
         deadline = time.time() + 3
         with self.cv:
@@ -962,6 +1102,17 @@ def compare_spectra(ref, test, low, high, bin_khz=50):
     series = [(k * bin_khz / 1000 + bin_khz / 2000, x, y) for k, x, y in zip(keys, ra, rb)]
     return {"corr": corr, "ref_peaks": pa, "test_peaks": pb, "both": both,
             "only_ref": only_a, "only_test": only_b, "series": series}
+
+
+def unique_path(path):
+    """path, or path with _2, _3 ... before the extension if it exists (two
+    scans started in the same second would otherwise share a file)."""
+    base, ext = os.path.splitext(path)
+    for k in range(2, 1000):
+        if not os.path.exists(path):
+            break
+        path = f"{base}_{k}{ext}"
+    return path
 
 
 def free_port():
@@ -1223,7 +1374,8 @@ GLOSSARY = [
      "and its P2R receiver to the same channel.\n\n"
      "The Shure PSM300 (G20 488-512, J13 566-590 MHz) has 9 groups of 15 "
      "channels, named 1-9 and A-F on the unit, so G3-CA means Group 3, Channel A. "
-     "Groups 1-4 each stay inside one TV channel, 5-8 span two, and group 9 uses "
+     "In groups 1-4, channels 1-7 sit inside one TV channel (5-8: two), so a "
+     "small rig can stay in one clear TV channel; channels 8-F spread out. Group 9 uses "
      "the whole band with wider spacing (Shure calls it robust); the plan shows "
      "which.\n\n"
      "Other tunable systems (Shure PSM300 H20, PSM900, PSM1000, Sennheiser ew IEM "
@@ -1235,6 +1387,19 @@ GLOSSARY = [
      "meter shows deviation in kHz without a pass/fail colour, because the maker "
      "publishes no maximum; rated peaks are used where published: AS-1400 "
      "±68 kHz, ew IEM G4 ±48 kHz, XSW IEM ±24 kHz."),
+    ("identify", "Identify Signals",
+     "Say which steady carriers are yours, so the plan keeps your IEMs in use.",
+     "After each scan the app looks for obvious steady carriers - narrow, strong "
+     "signals like an IEM or a wireless mic, not TV stations - and asks what they "
+     "are. Mark one as 'My IEM - in use now' and the plan keeps that channel and "
+     "fits the other IEMs around it, so you don't have to retune a pack that's "
+     "already working. 'My other wireless' adds it to Other Wireless (avoided and "
+     "checked for intermod), 'Not mine' labels it on the chart in red, and "
+     "'Ignore' stops the app asking about it. It only asks about new ones; Tools > "
+     "Identify Signals reopens the list to change or clear a label.\n\n"
+     "With a chart (AS-1200, PSM300 ...) every channel marked in use has to be in "
+     "the same group. If they aren't, the app says so and treats them as other "
+     "wireless instead."),
     ("floor", "Noise floor",
      "The level of empty spectrum; the dashed grey line. Signals are measured above it.",
      "The background level of the receiver and the room when nothing is "
@@ -1310,9 +1475,12 @@ GLOSSARY = [
      "red triangle."),
     ("ovlcheck", "Overload Check",
      "Two quick sweeps 15 dB apart in gain; signals that collapse are false.",
-     "Runs one sweep at your gain and one 15 dB lower. Real signals keep roughly "
-     "the same height above the noise floor; a signal whose height drops by 10 dB "
-     "or more is flagged as an overload product. With 'Auto-lower gain' on, the app "
+     "Runs one sweep at your gain and one 15 dB lower (or at 0 dB if your gain is "
+     "below 15). A real signal gets weaker by the gain change; a false one gets "
+     "weaker about three times as fast. The app works out how tall each signal "
+     "should be at the lower gain if it were real - allowing for the noise floor, "
+     "which at low gain is the dongle's own noise and barely moves - and flags "
+     "only signals at least 10 dB shorter than that. With 'Auto-lower gain' on, the app "
      "lowers the gain 5 dB at a time (up to 4 tries) until the check is clean, then "
      "scans at that gain."),
     ("verify", "Verify Engine",
@@ -1422,7 +1590,7 @@ UI_HELP = {
     "Number of IEMs": "imd", "Tuning band": "group",
     "Peak": "peak", "Average": "average", "IEM": "group", "IMD": "imd",
     "Live": "live", "Other": "other", "False": "overload",
-    "▶ Listen": "listen", "De-emphasis": "deemph", "Mono": "pilot",
+    "Identify Signals": "identify", "▶ Listen": "listen", "De-emphasis": "deemph", "Mono": "pilot",
     "Squelch": "squelch", "Volume": "listen",
 }
 
@@ -1524,6 +1692,8 @@ class App(tk.Tk):
         self.channels = None
         self.groups: dict[int, list[float]] | None = AS1200_D
         self.others = []
+        # signals the user identified: {"f": MHz, "role": iem|foreign|ignore, "label"}
+        self.sig_labels: list[dict[str, Any]] = []
         self.suspects = []
         self.ovl_checked = False
         self.ovl_cache = {}       # (gain, low, high) -> (time, suspects)
@@ -1861,6 +2031,7 @@ class App(tk.Tk):
             ("Load Scan CSV", self.load_csv),
             ("Export to WWB", self.export_wwb),
             ("Show Monitor", self.open_monitor),
+            ("Identify Signals", partial(self.identify_signals, False)),
             ("Glossary", self.open_glossary))
         for k, (text, cmd) in enumerate(tools):
             btn = ttk.Button(b, text=text, command=cmd)
@@ -2102,7 +2273,9 @@ class App(tk.Tk):
         p = r["plan"]
         if not p:
             return "critical", "No fit"
-        busy_ch = [f for f in p["freqs"] if r["level"].get(f, (-999,))[0] > r["floor"] + 10]
+        pins = p.get("pinned", [])                # their own carrier, not a problem
+        busy_ch = [f for f in p["freqs"] if r["level"].get(f, (-999,))[0] > r["floor"] + 10
+                   and not any(abs(f - q) < 0.002 for q in pins)]
         if busy_ch:
             return "serious", f"{len(busy_ch)} IEM on busy ch"
         if p["short"] or (self.others and p["other_hits"]):
@@ -2113,23 +2286,72 @@ class App(tk.Tk):
 
     # ---- settings -------------------------------------------------------
     def load_settings(self):
+        """Read saved settings. Each item is checked on its own: a damaged or
+        hand-edited value falls back to its default instead of stopping the
+        app from starting (it would then fail on every launch)."""
         try:
             with open(SETTINGS, encoding="utf-8") as f:
                 s = json.load(f)
         except (OSError, ValueError):
             return
+        if not isinstance(s, dict):
+            return
+
+        def num(x):
+            v = float(x)
+            if not math.isfinite(v):
+                raise ValueError(x)
+            return v
+
         for key, var in (("rtl", self.rtl_var), ("mode", self.mode_var),
                          ("low", self.low_var), ("high", self.high_var),
                          ("gain", self.gain_var), ("dur", self.dur_var),
                          ("slot", self.slot_var), ("spacing", self.space_var),
                          ("n", self.n_var)):
-            if key in s:
-                var.set(s[key])
-        self.others = [(float(f), str(l)) for f, l in s.get("others", [])]
-        self.channels = s.get("channels") or None
-        self.tv_loc = s.get("tv_loc", "")
-        self.tv_km = float(s.get("tv_km", 120))
-        self.tv = {int(k): v for k, v in (s.get("tv") or {}).items()}
+            v = s.get(key)
+            if isinstance(v, (str, int, float)) and not isinstance(v, bool):
+                if key in ("rtl", "mode") or self._is_num(v):
+                    var.set(str(v))
+        others = []
+        for o in s.get("others") or [] if isinstance(s.get("others"), list) else []:
+            try:
+                others.append((round(num(o[0]), 4), str(o[1]) if len(o) > 1 else ""))
+            except (TypeError, ValueError, IndexError, KeyError):
+                continue
+        self.others = others
+        labels = []
+        for d in s.get("sig_labels") or [] if isinstance(s.get("sig_labels"), list) else []:
+            try:
+                if isinstance(d, dict) and d.get("role") in self.ROLES:
+                    labels.append(dict(d, f=round(num(d["f"]), 4),
+                                       label=str(d.get("label", ""))))
+            except (TypeError, ValueError, KeyError):
+                continue
+        self.sig_labels = labels
+        ch = s.get("channels")
+        chans = []
+        if isinstance(ch, list):
+            for x in ch:
+                try:
+                    chans.append(round(num(x), 4))
+                except (TypeError, ValueError):
+                    continue
+        self.channels = sorted(set(chans)) or None
+        tl = s.get("tv_loc", "")
+        self.tv_loc = tl if isinstance(tl, str) else ""
+        try:
+            self.tv_km = num(s.get("tv_km", 120))
+        except (TypeError, ValueError):
+            self.tv_km = 120.0
+        tv = {}
+        if isinstance(s.get("tv"), dict):
+            for k, v in s["tv"].items():
+                try:
+                    if isinstance(v, list):
+                        tv[int(k)] = v
+                except (TypeError, ValueError):
+                    continue
+        self.tv = tv
         self.auto_ovl.set(bool(s.get("auto_ovl", True)))
         self.hop_engine.set(bool(s.get("hop_engine", True)))
         self.auto_gain.set(bool(s.get("auto_gain", True)))
@@ -2137,25 +2359,42 @@ class App(tk.Tk):
         if self.mode_var.get() not in list(BANDS) + [MODE_ANY, MODE_CUSTOM]:
             self.mode_var.set(list(BANDS)[0])
 
+    @staticmethod
+    def _is_num(v):
+        try:
+            return math.isfinite(float(v))
+        except (TypeError, ValueError):
+            return False
+
     def save_settings(self):
         s = {"rtl": self.rtl_var.get(), "mode": self.mode_var.get(),
              "low": self.low_var.get(), "high": self.high_var.get(),
              "gain": self.gain_var.get(), "dur": self.dur_var.get(),
              "slot": self.slot_var.get(), "spacing": self.space_var.get(),
              "n": self.n_var.get(), "others": self.others,
+             "sig_labels": self.sig_labels,
              "channels": self.channels, "auto_ovl": self.auto_ovl.get(),
              "auto_gain": self.auto_gain.get(), "tv_loc": self.tv_loc,
              "hop_engine": self.hop_engine.get(),
              "tv_km": self.tv_km, "tv": {str(k): v for k, v in self.tv.items()}}
-        try:
-            with open(SETTINGS, "w", encoding="utf-8") as f:
-                json.dump(s, f, indent=1)
+        tmp = SETTINGS + ".tmp"
+        try:                            # write then rename: a crash or full
+            with open(tmp, "w", encoding="utf-8") as f:     # disk mid-write
+                json.dump(s, f, indent=1)                   # can't leave a
+            os.replace(tmp, SETTINGS)                       # half file
         except OSError:
             pass
 
     def on_close(self):
         self.closing = True
+        self.cancel = True                  # workers check this between steps
+
+        def kill(pr):
+            if pr is not None and pr.poll() is None:
+                pr.terminate()
         for step in (self.save_settings,
+                     lambda: kill(self.check_proc),     # overload/verify sweep
+                     lambda: kill(getattr(self, "verify_tproc", None)),
                      lambda: self.monitor is not None and self.monitor.close(),
                      self._zoom_listen_stop,
                      lambda: self.zaudio is not None and self.zaudio.close(),
@@ -2187,12 +2426,17 @@ class App(tk.Tk):
 
     def params(self, quiet=False):
         try:
-            return dict(low=float(self.low_var.get()),
-                        high=float(self.high_var.get()),
-                        gain=float(self.gain_var.get()),
-                        dur=float(self.dur_var.get()),
-                        slot=float(self.slot_var.get()) / 1000,
-                        spacing=float(self.space_var.get()))
+            p = dict(low=float(self.low_var.get()),
+                     high=float(self.high_var.get()),
+                     gain=float(self.gain_var.get()),
+                     dur=float(self.dur_var.get()),
+                     slot=float(self.slot_var.get()) / 1000,
+                     spacing=float(self.space_var.get()))
+            if not all(math.isfinite(v) for v in p.values()):
+                raise ValueError("nan/inf")       # float() accepts 'nan', 'inf'
+            if p["high"] <= p["low"] or p["slot"] <= 0 or p["dur"] <= 0 or p["spacing"] < 0:
+                raise ValueError("range")
+            return p
         except ValueError:
             if not quiet:
                 messagebox.showerror("Input", "Check the number fields.")
@@ -2333,6 +2577,172 @@ class App(tk.Tk):
         win.minsize(700, 420)
 
     # ---- dialogs --------------------------------------------------------
+    # ---- identify signals (current channels, own gear, interferers) --------
+    ROLES = {"": "Not sure", "iem": "My IEM - in use now", "other": "My other wireless",
+             "foreign": "Not mine", "ignore": "Ignore"}
+
+    def pinned(self):
+        """Frequencies the user said are IEMs in use now (kept in the plan) -
+        only those inside the band being planned; a label made on another
+        band stays saved but doesn't count here."""
+        p = self.params(quiet=True)
+        lo, hi = (p["low"], p["high"]) if p else (-1e9, 1e9)
+        return [float(d["f"]) for d in self.sig_labels
+                if d.get("role") == "iem" and lo <= float(d["f"]) <= hi]
+
+    def _known(self, mhz, tol=0.1):
+        return (any(abs(float(d["f"]) - mhz) < tol for d in self.sig_labels)
+                or any(abs(f - mhz) < tol for f, _ in self.others))
+
+    def _snap(self, mhz):
+        """Nearest chart channel within 100 kHz (a carrier's strongest bin can
+        sit a few bins off its centre), else the 25 kHz grid."""
+        if self.groups:
+            best = min((f for ch in self.groups.values() for f in ch),
+                       key=lambda f: abs(f - mhz), default=None)
+            if best is not None and abs(best - mhz) <= 0.1:
+                return best
+        return round(round(mhz * 40) / 40, 3)
+
+    def _post_scan(self, path):
+        """After a scan: ask about new obvious carriers, then keep/discard."""
+        if self.closing:
+            return
+        self.identify_signals(True, on_done=partial(self.offer_keep, path))
+
+    def identify_signals(self, auto=True, on_done=None):
+        """List obvious carriers (and, opened by hand, the ones already
+        labelled) and let the user say what each one is. 'My IEM - in use now'
+        keeps that channel in the plan; 'My other wireless' adds it to Other
+        Wireless (avoided, intermod-checked); 'Not mine' labels it on the chart."""
+        r = self.result
+        p = self.params(quiet=True)
+        rows: list[dict[str, Any]] = []
+        if r and p:
+            susp = self.suspects
+            for mhz, h, kind in detect_carriers(r, p["low"], p["high"]):
+                if any(abs(mhz - x) < 0.05 for x in susp):
+                    continue                       # overload products aren't real
+                f = self._snap(mhz)
+                if auto and self._known(f):
+                    continue
+                if not any(abs(f - q["f"]) < 0.05 for q in rows):
+                    rows.append({"f": f, "h": h, "kind": kind, "role": "", "label": ""})
+        if not auto:
+            for d in self.sig_labels:
+                if not any(abs(float(d["f"]) - q["f"]) < 0.05 for q in rows):
+                    rows.append({"f": float(d["f"]), "h": None, "kind": "", "role": d["role"],
+                                 "label": d.get("label", "")})
+            for f, lab in self.others:            # Other Wireless in this band
+                if (p and p["low"] <= f <= p["high"]
+                        and not any(abs(f - q["f"]) < 0.05 for q in rows)):
+                    rows.append({"f": f, "h": None, "kind": "", "role": "other",
+                                 "label": lab})
+            for q in rows:
+                hit = [d for d in self.sig_labels if abs(float(d["f"]) - q["f"]) < 0.05]
+                if hit:
+                    q["role"], q["label"] = hit[0]["role"], hit[0].get("label", "")
+        for q in rows:                            # marked as my other wireless
+            oth = [lab for f, lab in self.others if abs(f - q["f"]) < 0.05]
+            if oth and not q["role"]:
+                q["role"], q["label"] = "other", oth[0]
+        rows.sort(key=lambda q: q["f"])
+        if not rows:
+            if not auto:
+                messagebox.showinfo("Identify signals", "No obvious carriers in this scan "
+                                    "and nothing labelled yet.", parent=self)
+            if on_done:
+                on_done()
+            return
+        win = self._dialog("Identify signals")
+        F = self.F
+        body = tk.Frame(win, bg=A["surface"])
+        body.pack(fill="both", expand=True, padx=18, pady=14)
+        tk.Label(body, text="These look like steady wireless carriers. Are any of "
+                 "them yours? Marking a channel as your IEM in use keeps it in the "
+                 "plan, and the app picks the rest around it.", bg=A["surface"],
+                 fg=A["text2"], font=F["small"], wraplength=520,
+                 justify="left").pack(anchor="w", pady=(0, 10))
+        grid = tk.Frame(body, bg=A["surface"])
+        grid.pack(anchor="w")
+        for col, txt in enumerate(("MHz", "Chart", "Level", "Seen", "What is it?",
+                                   "Label")):
+            tk.Label(grid, text=txt, bg=A["surface"], fg=A["placeholder"],
+                     font=F["tiny"]).grid(row=0, column=col, sticky="w", padx=(0, 10))
+        widgets = []
+        names = list(self.ROLES.values())
+        for i, q in enumerate(rows, 1):
+            tk.Label(grid, text=f"{q['f']:.3f}", bg=A["surface"], fg=A["text"],
+                     font=F["mono"]).grid(row=i, column=0, sticky="w", padx=(0, 10))
+            gc = gc_labels(q["f"], self.groups) if self.groups else ""
+            tk.Label(grid, text=(gc.split(",")[0] + (" …" if "," in gc else "")) or "-",
+                     bg=A["surface"], fg=A["text2"], font=F["small"]).grid(
+                row=i, column=1, sticky="w", padx=(0, 10))
+            tk.Label(grid, text=f"+{q['h']:.0f} dB" if q["h"] is not None else "",
+                     bg=A["surface"], fg=A["text2"], font=F["small"]).grid(
+                row=i, column=2, sticky="w", padx=(0, 10))
+            seen = {"comb": "evenly spaced - power supply?",
+                    "intermittent": "on and off"}.get(q["kind"], q["kind"])
+            tk.Label(grid, text=seen, bg=A["surface"],
+                     fg=A["caution"] if q["kind"] == "comb" else A["text2"],
+                     font=F["small"]).grid(row=i, column=3, sticky="w", padx=(0, 10))
+            rv = tk.StringVar(value=self.ROLES.get(q["role"], names[0]))
+            ttk.Combobox(grid, textvariable=rv, values=names, state="readonly",
+                         width=20).grid(row=i, column=4, sticky="w", padx=(0, 10), pady=2)
+            lv = tk.StringVar(value=q["label"])
+            ttk.Entry(grid, textvariable=lv, width=16).grid(row=i, column=5, sticky="w")
+            widgets.append((q, rv, lv))
+        btns = tk.Frame(body, bg=A["surface"])
+        btns.pack(anchor="e", pady=(12, 0))
+        back = {v: k for k, v in self.ROLES.items()}
+
+        def finish(save):
+            win.destroy()
+            if save:
+                changed = 0
+                for q, rv, lv in widgets:
+                    role, lab, f = back.get(rv.get(), ""), lv.get().strip(), q["f"]
+                    self.sig_labels = [d for d in self.sig_labels
+                                       if abs(float(d["f"]) - f) >= 0.05]
+                    if role == "other":
+                        keep = [(x, n) for x, n in self.others if abs(x - f) >= 0.05]
+                        old = [n for x, n in self.others if abs(x - f) < 0.05]
+                        self.others = sorted(keep + [(f, lab or (old[0] if old else "Mine"))])
+                        changed += 1
+                        continue
+                    if q["role"] == "other":      # no longer my other wireless
+                        self.others = [(x, n) for x, n in self.others
+                                       if abs(x - f) >= 0.05]
+                    if role:
+                        self.sig_labels.append({"f": f, "role": role, "label": lab or
+                                                {"iem": "In use", "foreign": "Not mine",
+                                                 "ignore": ""}[role]})
+                    changed += bool(role) or q["role"] != ""
+                self.sig_labels.sort(key=lambda d: float(d["f"]))
+                self.save_settings()
+                if changed:
+                    n_in = len(self.pinned())
+                    if n_in > self.n_iem():
+                        self.n_var.set(str(n_in))
+                    self.status(f"Signals labelled - {n_in} IEM channel(s) marked in use",
+                                "normal")
+                    self.reanalyze()
+            if on_done:
+                on_done()
+
+        ttk.Button(btns, text="Not now", command=partial(finish, False)).pack(
+            side="left", padx=(0, 8))
+        ttk.Button(btns, text="Save", style="Primary.TButton",
+                   command=partial(finish, True)).pack(side="left")
+        win.protocol("WM_DELETE_WINDOW", partial(finish, False))
+        win.bind("<Escape>", lambda e: finish(False))
+        win.resizable(False, False)
+        win.update_idletasks()
+        x = self.winfo_rootx() + (self.winfo_width() - win.winfo_reqwidth()) // 2
+        y = self.winfo_rooty() + (self.winfo_height() - win.winfo_reqheight()) // 3
+        win.geometry(f"+{max(0, x)}+{max(0, y)}")
+        win.lift()
+
     # ---- keep or discard a finished scan ----------------------------------
     def offer_keep(self, path):
         """Ask whether to keep a scan file the app just wrote (Keep is the
@@ -2435,7 +2845,9 @@ class App(tk.Tk):
                 tok = line.replace(",", " ").split()
                 if tok and not line.startswith("#"):
                     try:
-                        chans.append(float(tok[0]))
+                        v = float(tok[0])
+                        if math.isfinite(v) and v > 0:
+                            chans.append(round(v, 4))
                     except ValueError:
                         pass
         self.channels = chans or None
@@ -2477,7 +2889,10 @@ class App(tk.Tk):
                 if not tok or line.lstrip().startswith("#"):
                     continue
                 try:
-                    out.append((float(tok[0]), tok[1].strip() if len(tok) > 1 else ""))
+                    v = float(tok[0])
+                    if not math.isfinite(v) or v <= 0:
+                        raise ValueError(tok[0])
+                    out.append((round(v, 4), tok[1].strip() if len(tok) > 1 else ""))
                 except ValueError:
                     messagebox.showerror("Other Wireless", f"Not a frequency: {line}",
                                          parent=win)
@@ -2811,6 +3226,9 @@ class App(tk.Tk):
         threading.Thread(target=work, daemon=True).start()
 
     def _preflight_done(self, p, g, susp):
+        if self.cancel or self.closing:     # Stop landed after the last check
+            self._task_cancelled("Pre-scan check")
+            return
         self.ovl_checked, self.suspects = True, susp
         if g != p["gain"]:
             self.status(f"Gain lowered from {p['gain']:g} to {g:g} dB to stop overload",
@@ -2852,7 +3270,7 @@ class App(tk.Tk):
         else:
             self.status("Scanning with rtl_power (tuner-cursor engine off)", "standby")
         stamp = time.strftime("%Y%m%d_%H%M%S")
-        self.scan_csv = os.path.join(APP_DIR, f"scan_{stamp}.csv")
+        self.scan_csv = unique_path(os.path.join(APP_DIR, f"scan_{stamp}.csv"))
         try:
             self.proc = self._spawn(self._rtl_cmd(p, self.scan_csv))
         except OSError as e:
@@ -2881,7 +3299,10 @@ class App(tk.Tk):
             return
         elapsed = time.time() - self.scan_start
         self.progress["value"] = min(100, 100 * elapsed / max(self.scan_secs, 1))
-        self.reanalyze()
+        try:
+            self.reanalyze()
+        except Exception as e:      # noqa: BLE001 - a bad redraw must not wedge
+            self._report_error("scan update", e)  # the scan (busy forever)
         if self.proc.poll() is None:
             sweeps = self.result["sweeps"] if self.result else 0
             self.prog_lbl.config(text=f"Scanning  {int(elapsed)} / {int(self.scan_secs)} s"
@@ -2916,7 +3337,7 @@ class App(tk.Tk):
         else:
             self.status(f"Scan complete: {os.path.basename(self.scan_csv)} "
                         f"({self.result['sweeps']} sweeps)", "normal")
-        self.after(300, partial(self.offer_keep, self.scan_csv))
+        self.after(300, partial(self._post_scan, self.scan_csv))
 
     def stop_scan(self):
         self.user_stopped = True
@@ -2955,7 +3376,8 @@ class App(tk.Tk):
             self._ui(self.progress.configure, {"value": 100 * frac})
         if self.cancel:
             return None, g_lo, results
-        res = overload_compare(files[0][1], files[1][1], p["low"], p["high"])
+        res = overload_compare(files[0][1], files[1][1], p["low"], p["high"],
+                               gain_drop=g_hi - g_lo)
         for _, f in files:              # temporary sweep files
             try:
                 os.remove(f)
@@ -3005,6 +3427,10 @@ class App(tk.Tk):
                                      "-s", str(HopSweeper.RATE),
                                      "-f", str(int(round((lo + 1) * 1e6))),
                                      "-g", f"{p['gain']:g}"])
+                self.verify_tproc = tproc
+                if self.closing or self.cancel:
+                    tproc.terminate()
+                    raise OSError("cancelled")
                 threading.Thread(target=self._read_log, args=(tproc,), daemon=True).start()
                 sw = HopSweeper(self.np, vport, p["gain"])
                 test: dict[Any, Any] = {}
@@ -3200,8 +3626,6 @@ class App(tk.Tk):
         p = self.params(quiet=True)
         if not p:
             return
-        if self.zoom_on:
-            return
         if self.live_on:
             with self.live_lock:
                 bins = dict(self.live_bins)
@@ -3214,11 +3638,16 @@ class App(tk.Tk):
         else:
             bins, self.sweeps = {}, []
         mode = self.mode_var.get()
-        chans = self.channels if mode == MODE_CUSTOM else None
+        chans = (self.channels or []) if mode == MODE_CUSTOM else None
         self.result = analyze(bins, p["low"], p["high"], p["slot"], 0.025,
                               p["spacing"], chans, groups=self.groups,
                               n_iem=self.n_iem(),
-                              others=[f for f, _ in self.others]) if bins else None
+                              others=[f for f, _ in self.others],
+                              pinned=self.pinned()) if bins else None
+        if self.zoom_on:            # the zoom view owns the charts; refresh the
+            self.show_results()     # plan and its 1-9 presets (band changed)
+            self.show_preset_bar()
+            return
         self.draw()
         self.draw_waterfall()
         self.show_results()
@@ -3282,15 +3711,31 @@ class App(tk.Tk):
                             f"{'MHz':>8}  {'Peak':>6}\n", "dim")
             for i, (f, ch) in enumerate(zip(plan["freqs"], plan["chans"]), 1):
                 pk = r["level"].get(f, (float("nan"),))[0]
-                lv = ("serious" if pk > r["floor"] + 10 else
+                inuse = any(abs(f - q) < 0.002 for q in plan.get("pinned", []))
+                lv = ("normal" if inuse else "serious" if pk > r["floor"] + 10 else
                       "caution" if f in plan["other_hits"] or pk > r["floor"] + 6
                       else "normal")
                 self._sym(o, lv); o.insert("end", " ")
                 gc = gc_fmt(self.groups, plan["group"], ch) if plan["group"] else "-"
                 o.insert("end", f"{i:<4} {gc:<9} ", "val")
-                o.insert("end", f"{f:8.3f}  {pk:6.1f}\n")
+                o.insert("end", f"{f:8.3f}  {pk:6.1f}")
+                o.insert("end", "  in use\n" if inuse else "\n", "dim")
             if plan["relaxed"]:
-                o.insert("end", "Spacing relaxed to the maker's chart\n", "dim")
+                o.insert("end", "Closer than your spacing setting, but on the maker's "
+                                "chart (built to work together)\n", "dim")
+            if plan.get("pin_miss"):
+                self._sym(o, "caution")
+                o.insert("end", " The channels you marked in use aren't all in one group "
+                                "of this chart, so they're treated as other wireless "
+                                "(avoided) and the plan covers the rest\n", "caution")
+            elif plan.get("pinned"):
+                o.insert("end", f"{len(plan['pinned'])} kept as marked in use; the rest "
+                                "fit around them (Identify Signals to change)\n", "dim")
+            if plan.get("busy"):
+                self._sym(o, "serious")
+                o.insert("end", f" {len(plan['busy'])} of these sit on busy spectrum: this "
+                                f"chart has no clean channel left for {n} IEMs here. "
+                                "Use fewer, or another band/system\n", "serious")
             if plan["short"]:
                 self._sym(o, "serious")
                 o.insert("end", f" Only {len(plan['freqs'])} of {n} fit - lower the "
@@ -3303,6 +3748,10 @@ class App(tk.Tk):
             if most and n > most:
                 o.insert("end", f" This chart has {most} channels per group - "
                                 f"{n} IEMs won't fit in one group\n", "critical")
+            elif self.mode_var.get() == MODE_CUSTOM and not self.channels:
+                o.insert("end", " Your custom preset list is empty - add frequencies "
+                                "with Preset Channels, or pick a tuning band\n",
+                         "critical")
             else:
                 o.insert("end", f" No set of {n} channels fits - lower the spacing\n",
                          "critical")
@@ -3529,6 +3978,12 @@ class App(tk.Tk):
                 c.create_line(X(f), T, X(f), B, fill=self.OTHER, width=2)
                 c.create_text(X(f) - 4, T + 4, text=lab or f"{f:.3f}", anchor="ne",
                               fill=self.OTHER, font=F["tiny"])
+        for d in self.sig_labels:            # signals the user said aren't theirs
+            f = float(d["f"])
+            if d.get("role") == "foreign" and low <= f <= high:
+                c.create_line(X(f), T + 20, X(f), B, fill=self.SUSPECT, dash=(2, 3))
+                c.create_text(X(f) + 4, T + 20, text=d.get("label") or "Not mine",
+                              anchor="nw", fill=self.SUSPECT, font=F["tiny"])
         for f in self.suspects:
             if low <= f <= high:
                 draw_status(c, X(f), T + 52, "critical", 12)
@@ -3547,6 +4002,8 @@ class App(tk.Tk):
                 c.create_line(X(f), T, X(f), B, fill=self.GOOD, width=2)
                 lab = f"{i}" + (f" · {gc_fmt(self.groups, plan['group'], plan['chans'][i-1])}"
                                 if plan["group"] else "")
+                if any(abs(f - q) < 0.002 for q in plan.get("pinned", [])):
+                    lab += " · in use"
                 y = T + 4 + (i - 1) % 3 * 14
                 tid = c.create_text(X(f) + 4, y, text=lab, anchor="nw",
                                     fill=A["inverse"], font=F["tiny"])
@@ -3655,8 +4112,8 @@ class App(tk.Tk):
             messagebox.showerror("Could not start rtl_tcp", str(e))
             return False
         stamp = time.strftime("%Y%m%d_%H%M%S")
-        path = os.path.join(APP_DIR, f"scan_{stamp}" +
-                            ("_live.csv" if self.live_mode == "live" else ".csv"))
+        path = unique_path(os.path.join(APP_DIR, f"scan_{stamp}" +
+                           ("_live.csv" if self.live_mode == "live" else ".csv")))
         # one fixed 12.5 kHz grid for the whole session, wide enough for both
         # (alternating) hop grids, so every stored sweep lines up
         g0 = int(round((lo0 - 2 * HopSweeper.HALF) * 1e6 / 12500))
@@ -3679,6 +4136,7 @@ class App(tk.Tk):
                          "port": lport,
                          "lo": lo0, "hi": hi0, "gain": p["gain"], "path": path}
         self.live_on = True
+        self.prev_scan = self.scan_csv if self.result else None
         self.scan_csv = path
         self.proc_log = []
         threading.Thread(target=self._read_log, args=(proc,), daemon=True).start()
@@ -3770,13 +4228,14 @@ class App(tk.Tk):
         if getattr(self, "live_ctx", None) is not ctx or not self.live_on:
             return
         err = ctx.get("err") or "stream ended"
+        what = "Scan" if getattr(self, "live_mode", "live") == "scan" else "Live view"
         self.stop_live(quiet=True)
         log = "\n".join(self.proc_log[-6:])
-        msg = f"Live view stopped: {err}"
+        msg = f"{what} stopped: {err}"
         if "usb_claim_interface" in log:
             msg += "\n\nThe dongle is busy - close SDR# and try again."
-        messagebox.showerror("Live view", msg + ("\n\n" + log if log else ""))
-        self.status(f"Live view failed: {err}", "critical")
+        messagebox.showerror(what, msg + ("\n\n" + log if log else ""))
+        self.status(f"{what} failed: {err}", "critical")
 
     def stop_live(self, quiet=False, completed=False):
         ctx = getattr(self, "live_ctx", None)
@@ -3811,9 +4270,20 @@ class App(tk.Tk):
         elif not quiet:
             self.status(f"Live view stopped ({n} sweeps recorded to "
                         f"{os.path.basename(self.scan_csv)})", "standby")
+        prev = getattr(self, "prev_scan", None)
+        if n == 0 and prev and os.path.exists(prev) and not self.closing:
+            # nothing recorded (it never connected): keep showing the last scan
+            try:
+                if os.path.exists(self.scan_csv) and os.path.getsize(self.scan_csv) == 0:
+                    os.remove(self.scan_csv)
+            except OSError:
+                pass
+            self.scan_csv = prev
+            self.after(400, self.reanalyze)
+            return
         self.after(400, self.reanalyze)
         if not self.closing:
-            self.after(700, partial(self.offer_keep, self.scan_csv))
+            self.after(700, partial(self._post_scan, self.scan_csv))
 
     def _live_tick(self):
         if not self.live_on:

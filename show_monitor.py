@@ -39,6 +39,7 @@ import queue
 import threading
 import time
 import tkinter as tk
+import traceback
 from functools import partial
 from typing import Any
 from tkinter import ttk
@@ -47,7 +48,8 @@ import fm_listen
 
 BIN_HZ = 12500
 WIN_K = 24                  # window = +/-24 bins = +/-300 kHz around a target
-HOP_REACH = 0.6             # MHz: |target - hop centre| <= this keeps the window in the hop
+HOP_REACH = 0.575           # MHz: |target - hop centre| <= this keeps the window in the hop
+                            # (a hop keeps -0.9..+0.8875 MHz; the window needs +/-0.3)
 DC_KEEP_OUT = 0.05          # MHz: keep carriers off the hop centre (DC is interpolated)
 PARK_OFF = 0.3              # MHz: listening tunes this far above the channel
 CARRIER_K = 2               # +/-25 kHz: where the carrier peak is measured
@@ -190,10 +192,15 @@ class Analyzer:
         rel = {n: w - fl for n, (w, fl) in cycle.items()}
         if not self.base:
             for n, r in rel.items():
-                self.learn[n].append(r)
-            if self.cycles >= LEARN_CYCLES and now - self.t0 >= LEARN_SECS:
-                self.base = {n: np.median(np.array(v), axis=0)
-                             for n, v in self.learn.items() if v}
+                self.learn.setdefault(n, []).append(r)
+            # done once *every* channel has enough samples - while listening
+            # only the parked window is measured, and a channel learned from
+            # nothing would never alert
+            names = [t.name for t in self.targets]
+            if (all(len(self.learn.get(n, ())) >= LEARN_CYCLES for n in names)
+                    and now - self.t0 >= LEARN_SECS):
+                self.base = {n: np.median(np.array(self.learn[n]), axis=0)
+                             for n in names}
                 self.learn = {}
         changes = []
         active = [t.mhz for t in self.targets if t.kind == "iem" and t.tx_on]
@@ -302,15 +309,27 @@ class MonitorEngine:
         for t in targets:
             self.by_mhz[t.mhz].append(t)
         self.alive = True
-        self.park_req: float | None = None    # MHz to park on (listening), set by the UI
+        # (MHz, serial) to park on while listening, set by the UI. The serial
+        # makes STOP+LISTEN or A->B->A within one poll a new request.
+        self.park_req: tuple[float, int] | None = None
+        self._serial = 0
+
+    def request_park(self, mhz):
+        self._serial += 1
+        self.park_req = (mhz, self._serial)
+        return self._serial
+
+    def unpark(self):
+        self.park_req = None
 
     def run(self, proc):
         try:
             self.sw.connect(proc)
             self.q.put(("connected", None))
             while self.alive:
-                if self.park_req is not None:
-                    self._park(self.park_req)
+                req = self.park_req
+                if req is not None:
+                    self._park(req)
                     continue
                 t0 = time.time()
                 cycle: dict[str, Any] = {}
@@ -325,6 +344,10 @@ class MonitorEngine:
         except OSError as e:
             if self.alive:
                 self.q.put(("error", str(e)))
+        except Exception as e:      # noqa: BLE001 - a dead thread must restart
+            traceback.print_exc()
+            if self.alive:
+                self.q.put(("error", f"{type(e).__name__}: {e}"))
 
     def _windows(self, freqs, db, grp, cycle):
         """Cut the +/-WIN_K bin window around each target out of a hop."""
@@ -340,18 +363,22 @@ class MonitorEngine:
             for t in self.by_mhz[mhz]:
                 cycle[t.name] = (d[lo:hi].copy(), floor)
 
-    def _park(self, mhz):
+    def _park(self, req):
         """Listening: sit on one channel (tuned PARK_OFF above it, so DC is
         out of the way) for the FM demodulator, and keep reporting every
         target that fits in the same window so their alerts keep working."""
+        mhz, serial = req
         lo = round(round((mhz + PARK_OFF) / (BIN_HZ / 1e6)) * (BIN_HZ / 1e6), 4)
         vf = self.sw.tune(lo)
         grp = [f for f in self.by_mhz
                if abs(f - lo) <= HOP_REACH and abs(f - lo) >= DC_KEEP_OUT]
-        self.q.put(("parked", (mhz, lo, vf)))
+        self.q.put(("parked", (mhz, lo, vf, serial)))
         last = time.time()
-        while self.running() and self.park_req == mhz:
-            time.sleep(0.5)
+        while self.running() and self.park_req is req:
+            for _ in range(10):               # 0.5 s, but notice a change fast
+                time.sleep(0.05)
+                if self.park_req is not req or not self.running():
+                    return
             raw = self.sw.latest(self.sw.cap, vf)
             if raw is not None:
                 cycle: dict[str, Any] = {}
@@ -427,6 +454,8 @@ class ShowMonitor(tk.Toplevel):
         self.last_cycle = None
         self.sdr_state = "connecting"   # connecting/running/restarting/error
         self.listen_t: Target | None = None     # channel being listened to
+        self.park_serial = 0
+        self._restart_id = None                  # pending _start_stream after-id
         self.listener: fm_listen.Listener | None = None
         self.audio: Any = None
         self.seen: dict[str, float] = {}         # target name -> last time measured
@@ -483,16 +512,37 @@ class ShowMonitor(tk.Toplevel):
         self.sdr_state = "restarting"
         self.log(f"SDR stream lost ({why}) - restarting", "serious")
         self._event("SDR", "", "serious", f"restart: {why}")
-        self.after(1200, lambda: not self.closing and self._start_stream())
+        self._schedule_start(1200)
+
+    def _schedule_start(self, ms):
+        """One pending (re)start at a time - a second click or error while
+        one is waiting would otherwise start a second engine and rtl_tcp."""
+        if self._restart_id is not None:
+            try:
+                self.after_cancel(self._restart_id)
+            except tk.TclError:
+                pass
+        self._restart_id = self.after(ms, self._delayed_start)
+
+    def _delayed_start(self):
+        self._restart_id = None
+        if not self.closing:
+            self._start_stream()
 
     def manual_restart(self):
         self.restarts.clear()
         self._stop_stream()
+        self.sdr_state = "restarting"
         self.log("Restarting SDR stream", "standby")
-        self.after(600, self._start_stream)
+        self._schedule_start(600)
 
     def close(self):
         self.closing = True
+        if self._restart_id is not None:
+            try:
+                self.after_cancel(self._restart_id)
+            except tk.TclError:
+                pass
         self._stop_stream()
         if self.audio:
             self.audio.close()
@@ -511,13 +561,17 @@ class ShowMonitor(tk.Toplevel):
                     self.sdr_state = "running"
                     self.log("SDR connected", "normal")
                     if self.listen_t and self.engine:      # after a restart
-                        self.engine.park_req = self.listen_t.mhz
+                        self.park_serial = self.engine.request_park(self.listen_t.mhz)
                 elif kind == "parked":
                     self._parked(*data)
                 elif kind == "error":
                     self._restart(data)
                 elif kind == "cycle":
-                    self._on_cycle(*data)
+                    try:
+                        self._on_cycle(*data)
+                    except Exception as e:      # noqa: BLE001 - keep polling
+                        traceback.print_exc()
+                        self.log(f"Monitor error (still running): {e}", "caution")
         except queue.Empty:
             pass
         # watchdog: no cycle in 10 s while running
@@ -566,7 +620,7 @@ class ShowMonitor(tk.Toplevel):
         self.lpanel.set_listening(True, f"{t.name}  {t.gc}  {t.mhz:.3f} MHz",
                                   "tuning…")
         if self.engine:
-            self.engine.park_req = t.mhz
+            self.park_serial = self.engine.request_park(t.mhz)
         self.log(f"Listening to {t.name} {t.mhz:.3f} - channels outside "
                  f"±{HOP_REACH:.1f} MHz are paused", "standby")
         self._redraw()
@@ -578,7 +632,7 @@ class ShowMonitor(tk.Toplevel):
         self.listen_t = None
         self._stop_listener()
         if self.engine:
-            self.engine.park_req = None
+            self.engine.unpark()
         self.lpanel.set_listening(False, "Click an IEM's spectrum (or Listen beside "
                                   "a backup) to hear it")
         self.log(f"Stopped listening to {t.name} - hopping all channels again", "standby")
@@ -592,10 +646,11 @@ class ShowMonitor(tk.Toplevel):
             if iems:
                 self.listen(iems[0])
 
-    def _parked(self, mhz, lo, vf):
+    def _parked(self, mhz, lo, vf, serial=None):
         t = self.listen_t
-        if not t or abs(t.mhz - mhz) > 1e-6 or not self.engine:
-            return
+        if (not t or abs(t.mhz - mhz) > 1e-6 or not self.engine
+                or (serial is not None and serial != self.park_serial)):
+            return                            # an older request
         self._stop_listener()
         self.listener = fm_listen.Listener(self.np, self.engine.sw, lo * 1e6,
                                            mhz * 1e6, vf, self.audio,
@@ -610,6 +665,13 @@ class ShowMonitor(tk.Toplevel):
     def _listen_opts(self, opts):
         if self.listener:
             self.listener.set_options(opts)
+
+    def _ranked(self):
+        """Backups best first, with ones not measured lately (paused while
+        listening) moved to the end - their 'clear' is out of date."""
+        r = self.an.ranked_backups()
+        return ([x for x in r if not self.paused(x[0])]
+                + [x for x in r if self.paused(x[0])])
 
     def paused(self, t):
         """True while listening and t hasn't been measured for a few seconds."""
@@ -767,7 +829,7 @@ class ShowMonitor(tk.Toplevel):
 
     def _relearn(self):
         self.an.relearn()
-        self.log("Re-learning baseline (~8 s)", "standby")
+        self.log(f"Re-learning baseline ({LEARN_CYCLES} cycles)", "standby")
 
     def _tx_click(self, t, _e=None):
         self._toggle_tx(t)
@@ -809,10 +871,10 @@ class ShowMonitor(tk.Toplevel):
         if self.listen_t:
             sub += (f"  ·  LISTENING to {self.listen_t.name} {self.listen_t.mhz:.3f}"
                     " - channels outside its window are paused")
-        best = self.an.ranked_backups()
+        best = self._ranked()
         if best and not self.an.learning:
             t, _ = best[0]
-            if self.an.st[t.name]["clear_since"] is not None:
+            if self.an.st[t.name]["clear_since"] is not None and not self.paused(t):
                 sub += f"  ·  best backup {t.gc or t.name} {t.mhz:.3f}"
         self.ban_sub.config(text=sub)
 
@@ -964,11 +1026,12 @@ class ShowMonitor(tk.Toplevel):
         for x, h in zip(cols, heads):
             c.create_text(x, 8, anchor="nw", text=h, fill=A["placeholder"], font=F["tiny"])
         y = 26
-        for rank, (t, dur) in enumerate(self.an.ranked_backups()):
+        for rank, (t, dur) in enumerate(self._ranked()):
             if y > H - 18:
                 break
             s = self.an.st[t.name]
-            best = rank == 0 and s["clear_since"] is not None and not s["imd"]
+            best = (rank == 0 and s["clear_since"] is not None and not s["imd"]
+                    and not self.paused(t))
             if best:
                 c.create_rectangle(4, y - 3, W - 4, y + 19, fill=A["selected"], outline="")
             paused = self.paused(t)

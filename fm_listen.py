@@ -99,6 +99,8 @@ class FIR:
 
     def __call__(self, x):
         np = self.np
+        if len(x) == 0:          # np.convolve 'valid' would swap its arguments
+            return np.zeros(0, np.complex64 if np.iscomplexobj(self.h) else np.float32)
         x = np.concatenate((self.hist, x.astype(np.float32, copy=False)))
         self.hist = x[len(x) - (len(self.h) - 1):]
         if np.iscomplexobj(self.h):
@@ -141,7 +143,7 @@ class Deemphasis:
         self.hist = np.zeros((len(self.h) - 1, 2), dtype=np.float32)
 
     def __call__(self, x):                    # x: (n, 2)
-        if self.h is None:
+        if self.h is None or len(x) == 0:
             return x
         np = self.np
         xx = np.concatenate((self.hist, x))
@@ -166,8 +168,17 @@ class FMDemod:
                  max_dev_hz=MAX_DEV_HZ):
         self.np = np
         self.max_dev = float(max_dev_hz)  # the system's rated peak deviation
-        self.dec1 = Decimator(np, lowpass_taps(np, 97, CHAN_HALF_HZ, FS_IN), DEC1,
-                              np.complex64)
+        hc = lowpass_taps(np, 97, CHAN_HALF_HZ, FS_IN)
+        self.dec1 = Decimator(np, hc, DEC1, np.complex64)
+        # the L-R sidebands at 38 kHz come out a little low: the channel
+        # filter droops there, and the phase-difference discriminator acts
+        # like a one-sample average (sinc). Left uncorrected they don't
+        # cancel fully and separation stops near 28 dB; boost them back.
+        k = np.arange(len(hc))
+        h38 = abs(complex(np.sum(hc * np.exp(-2j * math.pi * 38_000 / FS_IN * k))))
+        h0 = abs(float(np.sum(hc)))
+        x = math.pi * 38_000 / FS_IF
+        self.s_eq = float(1 / ((h38 / h0) * (math.sin(x) / x)))
         t = 191
         self.pilot = FIR(np, analytic_bandpass_taps(np, t, 19_000, 1_000, FS_IF))
         self.delay = Delay(np, (t - 1) // 2)
@@ -201,6 +212,8 @@ class FMDemod:
 
     def process(self, raw):
         np = self.np
+        if len(raw) % 2:
+            raw = raw[:-1]                    # whole I/Q pairs only
         iq = np.frombuffer(raw, dtype=np.uint8).astype(np.float32)
         iq = (iq - 127.4) * (1 / 128.0)
         z = iq[0::2] + 1j * iq[1::2]
@@ -229,7 +242,9 @@ class FMDemod:
         # scale: rms over the 40 kHz band, as if spread over the whole composite
         hf *= math.sqrt(FS_IF / 2 / 40_000)
         self.hf = hf if self.hf is None else self.hf * 0.7 + hf * 0.3
-        if self.sq_open and self.hf > self.SQ_CLOSE_HZ:
+        if rssi < -60:                       # no signal at all (dead or stuck
+            self.sq_open = False             # stream): FM noise reads ~0 there
+        elif self.sq_open and self.hf > self.SQ_CLOSE_HZ:
             self.sq_open = False
         elif not self.sq_open and self.hf < self.SQ_OPEN_HZ:
             self.sq_open = True
@@ -248,7 +263,7 @@ class FMDemod:
             # pilot = sin(wt) -> its analytic form squared is -exp(j2wt), so the
             # 38 kHz sub-carrier sin(2wt) is -Im(p^2)/|p^2|, sample by sample
             sub = -(p2.imag / np.maximum(np.abs(p2), np.float32(1e-3)))
-            s = self.dec_s(d * sub.astype(np.float32) * 2)
+            s = self.dec_s(d * sub.astype(np.float32) * (2 * self.s_eq))
             k = min(len(m), len(s))
             scale = 1 / (2 * MPX_GAIN * self.max_dev)
             left = (m[:k] + s[:k]) * scale
@@ -256,7 +271,7 @@ class FMDemod:
         else:
             self.dec_s(d)                       # keep its history in step
             if self.stereo:                     # stereo signal, listened in mono
-                left = right = m * (1 / (2 * MPX_GAIN * self.max_dev)) * 2
+                left = right = m * (1 / (2 * MPX_GAIN * self.max_dev))
             else:
                 left = right = m * (1 / self.max_dev)
         audio = self.deemph(np.stack([left, right], axis=1).astype(np.float32))
@@ -359,11 +374,11 @@ class AudioOut:
                 self.started = False           # build the cushion up again
 
     def close(self):
-        try:
-            self.stream.stop()
-            self.stream.close()
-        except Exception:      # noqa: BLE001
-            pass
+        for step in (self.stream.stop, self.stream.close):
+            try:
+                step()
+            except Exception:      # noqa: BLE001 - close even if stop failed
+                pass
 
 
 def open_audio(parent=None, ask_install=True):
@@ -433,6 +448,8 @@ class Listener:
             self.volume = float(opts.get("volume", self.volume))
             self.squelch = bool(opts.get("squelch", self.squelch))
             self.demod.force_mono = bool(opts.get("mono", self.demod.force_mono))
+            if opts.get("max_dev_khz"):
+                self.demod.max_dev = float(opts["max_dev_khz"]) * 1000
             tau = DEEMPH.get(opts.get("deemph"), self.demod.deemph.tau)
             if tau != self.demod.deemph.tau:
                 self.demod.set_deemph(tau)
@@ -441,6 +458,15 @@ class Listener:
         self.alive = False
 
     def _run(self):
+        try:
+            self._loop()
+        except Exception as e:      # noqa: BLE001 - report, don't die silently
+            import traceback
+            traceback.print_exc()
+            self.err = f"{type(e).__name__}: {e}"
+            self.alive = False
+
+    def _loop(self):
         np = self.np
         while self.alive:
             with self.lock:
@@ -460,7 +486,8 @@ class Listener:
                 break
             if gap:
                 self.gaps += 1
-                self.demod.reset()
+                with self.lock:
+                    self.demod.reset()
             if not data:
                 continue
             with self.lock:
@@ -542,9 +569,12 @@ class ListenPanel(tk.Frame):
         """Peak deviation of the system being listened to (meter scale).
         rated=False: no published limit - the meter shows kHz against a typical
         scale without the green/yellow/red judgement."""
+        changed = float(max_dev_khz) != self.max_dev_khz
         self.max_dev_khz = float(max_dev_khz)
         self.dev_rated = bool(rated)
         self.show(None)
+        if changed:
+            self._changed()       # a running demodulator rescales too
 
     def _changed(self):
         self.on_options(self.options())
